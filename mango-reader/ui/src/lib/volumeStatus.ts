@@ -1172,9 +1172,19 @@ export function groupReviewQueueBySeries(
   ownedVolumesBySeries: Record<string, number[]> = {},
   totalsBySeries: Record<string, number | null> = {}
 ): SeriesGroupedReviewQueue[] {
+  // Deduplicate incoming items by ID to prevent duplicate-key rendering exceptions in Svelte
+  const seenIds = new Set<number>();
+  const uniqueItems: ReviewQueueItem[] = [];
+  for (const item of items) {
+    if (!seenIds.has(item.id)) {
+      seenIds.add(item.id);
+      uniqueItems.push(item);
+    }
+  }
+
   const groupsMap = new Map<string, ReviewQueueItem[]>();
 
-  for (const item of items) {
+  for (const item of uniqueItems) {
     const key = item.seriesId || item.seriesTitle || (item.mangaId ? `manga:${item.mangaId}` : 'unknown');
     if (!groupsMap.has(key)) {
       groupsMap.set(key, []);

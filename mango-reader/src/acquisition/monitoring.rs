@@ -589,8 +589,15 @@ pub fn list_review_queue(conn: &Connection, status: Option<&str>) -> Result<Vec<
                           sr.missing_volumes_json
                    FROM acquisition_review_queue q
                    LEFT JOIN manga m ON m.id = q.manga_id
-                   LEFT JOIN series_reconciliations sr ON (sr.series_id = q.series_id OR sr.title = q.series_title COLLATE NOCASE)
-                   LEFT JOIN tracked_catalog tc ON (tc.manga_id = q.manga_id OR tc.title = q.series_title COLLATE NOCASE)".to_string();
+                   LEFT JOIN series_reconciliations sr ON sr.series_id = COALESCE(
+                       (SELECT sr2.series_id FROM series_reconciliations sr2 WHERE sr2.series_id = q.series_id LIMIT 1),
+                       (SELECT sr2.series_id FROM series_reconciliations sr2 WHERE q.manga_id IS NOT NULL AND sr2.manga_id = q.manga_id LIMIT 1),
+                       (SELECT sr2.series_id FROM series_reconciliations sr2 WHERE sr2.title = q.series_title COLLATE NOCASE LIMIT 1)
+                   )
+                   LEFT JOIN tracked_catalog tc ON tc.id = COALESCE(
+                       (SELECT tc2.id FROM tracked_catalog tc2 WHERE q.manga_id IS NOT NULL AND tc2.manga_id = q.manga_id LIMIT 1),
+                       (SELECT tc2.id FROM tracked_catalog tc2 WHERE tc2.title = q.series_title COLLATE NOCASE LIMIT 1)
+                   )".to_string();
 
     let mut conditions = Vec::new();
 
@@ -621,8 +628,12 @@ pub fn list_review_queue(conn: &Connection, status: Option<&str>) -> Result<Vec<
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map([], map_review_queue_row)?;
     let mut list = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
     for r in rows {
         let item = r?;
+        if !seen_ids.insert(item.id) {
+            continue;
+        }
         // Post-filter: If volume is confirmed owned in Komga reconciliation, do not return as pending proposal
         if item.status == "pending" && item.confirmed_owned_volumes.iter().any(|&v| (v - item.volume_number).abs() < 0.001) {
             continue;
@@ -648,8 +659,15 @@ pub fn get_review_queue_item(conn: &Connection, id: i64) -> Result<Option<Review
                 sr.missing_volumes_json
          FROM acquisition_review_queue q
          LEFT JOIN manga m ON m.id = q.manga_id
-         LEFT JOIN series_reconciliations sr ON (sr.series_id = q.series_id OR sr.title = q.series_title COLLATE NOCASE)
-         LEFT JOIN tracked_catalog tc ON (tc.manga_id = q.manga_id OR tc.title = q.series_title COLLATE NOCASE)
+         LEFT JOIN series_reconciliations sr ON sr.series_id = COALESCE(
+             (SELECT sr2.series_id FROM series_reconciliations sr2 WHERE sr2.series_id = q.series_id LIMIT 1),
+             (SELECT sr2.series_id FROM series_reconciliations sr2 WHERE q.manga_id IS NOT NULL AND sr2.manga_id = q.manga_id LIMIT 1),
+             (SELECT sr2.series_id FROM series_reconciliations sr2 WHERE sr2.title = q.series_title COLLATE NOCASE LIMIT 1)
+         )
+         LEFT JOIN tracked_catalog tc ON tc.id = COALESCE(
+             (SELECT tc2.id FROM tracked_catalog tc2 WHERE q.manga_id IS NOT NULL AND tc2.manga_id = q.manga_id LIMIT 1),
+             (SELECT tc2.id FROM tracked_catalog tc2 WHERE tc2.title = q.series_title COLLATE NOCASE LIMIT 1)
+         )
          WHERE q.id = ?1",
         [id],
         map_review_queue_row,

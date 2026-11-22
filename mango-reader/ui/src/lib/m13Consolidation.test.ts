@@ -531,5 +531,42 @@ describe('Mango M13 — Unified Series Workspace, Acquisition Inbox & Lifecycle 
       expect(groups[0].isKomgaConfirmed).toBe(true);
       expect(groups[0].monitorOrigins).toEqual(['lists']);
     });
+
+    it('deduplicates proposals with identical IDs to prevent each_key_duplicate crashes in Svelte', () => {
+      const itemDup1: ReviewQueueItem = {
+        id: 731,
+        mangaId: 850,
+        seriesId: 'manga:850',
+        seriesTitle: 'Kagurabachi',
+        volumeNumber: 9,
+        recommendedCandidateId: 'cand-kagu-9',
+        provider: 'madokami',
+        title: 'Kagurabachi v09',
+        rawTitle: 'Kagurabachi v09.cbz',
+        qualityScore: 80,
+        confidence: 'high',
+        status: 'pending',
+        createdAt: 100,
+        updatedAt: 100,
+        acquisitionPriority: 1,
+        isSafeToApprove: true,
+        inLibrary: true,
+        eligibilityReason: 'Explicit Mango Library Member',
+        komgaMappingStatus: 'mapped',
+        ownershipStatus: 'confirmed_owned',
+        confirmedOwnedVolumes: [1, 2, 3, 4, 5, 6, 7, 8],
+        confirmedMissingVolumes: [],
+      };
+
+      const itemDup2: ReviewQueueItem = { ...itemDup1 };
+
+      // Calling groupReviewQueueBySeries with duplicated items
+      const groups = groupReviewQueueBySeries([itemDup1, itemDup2]);
+      expect(groups).toHaveLength(1);
+      // Primary proposals must be deduplicated to exactly 1
+      expect(groups[0].primaryProposals).toHaveLength(1);
+      expect(groups[0].primaryProposals[0].id).toBe(731);
+      expect(groups[0].pendingCount).toBe(1);
+    });
   });
 });

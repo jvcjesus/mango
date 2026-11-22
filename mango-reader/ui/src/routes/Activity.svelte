@@ -121,20 +121,58 @@
     return map;
   });
 
+  const uniqueReviewItems = $derived.by<ReviewQueueItem[]>(() => {
+    const seen = new Set<number>();
+    const res: ReviewQueueItem[] = [];
+    for (const item of reviewItems) {
+      if (!seen.has(item.id)) {
+        seen.add(item.id);
+        res.push(item);
+      }
+    }
+    return res;
+  });
+
   const groupedSeriesInbox = $derived.by<SeriesGroupedReviewQueue[]>(() => {
-    if (!reviewItems.length) return [];
-    return groupReviewQueueBySeries(reviewItems, ownedVolumesMap, totalsMap);
+    if (!uniqueReviewItems.length) return [];
+    return groupReviewQueueBySeries(uniqueReviewItems, ownedVolumesMap, totalsMap);
   });
 
   const totalPendingProposals = $derived.by(() => {
-    return reviewItems.filter((i) => i.status === 'pending').length;
+    return uniqueReviewItems.filter((i) => i.status === 'pending').length;
   });
+
+  const allSafeProposals = $derived.by<ReviewQueueItem[]>(() => {
+    const list: ReviewQueueItem[] = [];
+    for (const g of groupedSeriesInbox) {
+      for (const p of g.primaryProposals) {
+        if (p.isSafeToApprove && p.status === 'pending') {
+          list.push(p);
+        }
+      }
+    }
+    return list;
+  });
+
+  async function handleApproveAllSafe() {
+    const ids = allSafeProposals.map((p) => p.id);
+    if (ids.length === 0) return;
+    await handleBatchApprove(ids);
+  }
+
+  function handleSelectAllSafe() {
+    const next = new Set(selectedReviewIds);
+    for (const p of allSafeProposals) {
+      next.add(p.id);
+    }
+    selectedReviewIds = next;
+  }
 
   async function handleApproveReviewItem(id: number) {
     reviewActionBusy = true;
     try {
       const res = await approveReviewQueueItem(id);
-      toast.success(res.queued ? 'Approved and queued for download' : 'Approved');
+      toast.success(res.queued ? 'Approved & queued for download (view in In Progress tab)' : 'Approved');
       await loadReviewQueue();
     } catch (e) {
       toast.error(message(e));
@@ -176,7 +214,7 @@
     reviewActionBusy = true;
     try {
       const res = await batchApproveReviewQueue(ids);
-      toast.success(`Approved ${res.approved} of ${res.total} proposals`);
+      toast.success(`Approved ${res.approved} of ${res.total} proposals (view in In Progress tab)`);
       selectedReviewIds.clear();
       await loadReviewQueue();
     } catch (e) {
@@ -193,10 +231,10 @@
     selectedReviewIds = next;
   }
 
-  function toggleSeriesExpand(seriesId: string) {
+  function toggleSeriesExpand(seriesId: string, currentVal: boolean) {
     expandedSeriesGroups = {
       ...expandedSeriesGroups,
-      [seriesId]: !expandedSeriesGroups[seriesId],
+      [seriesId]: !currentVal,
     };
   }
 
@@ -523,21 +561,41 @@
           {/each}
         </div>
 
-        {#if selectedReviewIds.size > 0}
-          <div class="batch-bar">
-            <span class="batch-count">{selectedReviewIds.size} selected</span>
+        <div class="inbox-quick-actions">
+          {#if reviewStatusFilter === 'pending' && allSafeProposals.length > 0}
             <button
-              class="btn spot sm"
-              onclick={() => handleBatchApprove(Array.from(selectedReviewIds))}
+              class="btn sm spot icon-text"
+              onclick={handleApproveAllSafe}
               disabled={reviewActionBusy}
+              title="Approve all next missing volumes ready for acquisition"
             >
-              <Icon name="check" size={14} /> Approve Selected
+              <Icon name="check" size={14} /> Approve All Ready ({allSafeProposals.length})
             </button>
-            <button class="btn subtle sm" onclick={() => selectedReviewIds.clear()}>
-              Clear
+            <button
+              class="btn sm subtle"
+              onclick={handleSelectAllSafe}
+              title="Select all next missing volumes ready for acquisition"
+            >
+              Select All Ready
             </button>
-          </div>
-        {/if}
+          {/if}
+
+          {#if selectedReviewIds.size > 0}
+            <div class="batch-bar">
+              <span class="batch-count">{selectedReviewIds.size} selected</span>
+              <button
+                class="btn spot sm icon-text"
+                onclick={() => handleBatchApprove(Array.from(selectedReviewIds))}
+                disabled={reviewActionBusy}
+              >
+                <Icon name="check" size={14} /> Approve Selected
+              </button>
+              <button class="btn subtle sm" onclick={() => selectedReviewIds.clear()}>
+                Clear
+              </button>
+            </div>
+          {/if}
+        </div>
       </div>
 
       <Notice loading={reviewLoading} error={reviewError} retry={loadReviewQueue} />
@@ -757,11 +815,11 @@
                       <div class="expand-header-row">
                         <button
                           class="btn text sm expand-toggle-btn"
-                          onclick={() => toggleSeriesExpand(group.seriesId)}
+                          onclick={() => toggleSeriesExpand(group.seriesId, isExpanded)}
                         >
-                          <Icon name={isExpanded ? 'arrow' : 'forward'} size={13} />
+                          <Icon name={isExpanded ? 'up' : 'down'} size={13} />
                           <span>
-                            {isExpanded ? 'Hide' : 'Show'} {group.outOfOrderCount} Out-of-Order Volume{group.outOfOrderCount === 1 ? '' : 's'}
+                            {isExpanded ? 'Hide' : 'Show'} {group.outOfOrderCount} Gated / Out-of-Order Volume{group.outOfOrderCount === 1 ? '' : 's'}
                             (Volumes {group.outOfOrderProposals.map((p) => p.volumeNumber).join(', ')})
                           </span>
                         </button>
@@ -1223,6 +1281,13 @@
   .filter-pills {
     display: flex;
     gap: 0.35rem;
+    flex-wrap: wrap;
+  }
+
+  .inbox-quick-actions {
+    display: flex;
+    align-items: center;
+    gap: 0.75rem;
     flex-wrap: wrap;
   }
 
