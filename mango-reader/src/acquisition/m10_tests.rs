@@ -191,6 +191,16 @@ async fn test_m10_keiyoushi_extension_release_aggregation() {
                     (103, 1, '/c20', 'Volume 03 Chapter 20', 20.0, 1600000020, 'NekoScans', 3, 1600000020)",
             [],
         )?;
+        db_conn.execute_batch(
+            "INSERT INTO manga (id,source_id,url,title) VALUES
+                (2,10,'/other','Haikyu!! Remix'),(3,10,'/alternate','Haikyu!!');
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<210)
+             INSERT INTO chapters (manga_id,url,name,chapter_number,date_upload,source_order,fetched_at)
+                SELECT 1,'/early/'||i,'Volume 01 Chapter '||i,1,1000,i,1000 FROM n;
+             INSERT INTO chapters (manga_id,url,name,chapter_number,date_upload,source_order,fetched_at)
+                VALUES (2,'/spinoff','Volume 03 Chapter 24',24,1000,1,1000),
+                       (3,'/alt','Volume 03 Chapter 22',22,1000,1,1000);"
+        )?;
         Ok(())
     }).await.unwrap();
 
@@ -203,7 +213,9 @@ async fn test_m10_keiyoushi_extension_release_aggregation() {
     };
 
     let candidates = provider.search_releases(&query).await.unwrap();
-    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates.len(), 2);
+    assert_ne!(candidates[0].candidate_id, candidates[1].candidate_id);
+    assert!(candidates[1].title.contains("22-22"));
     let cand = &candidates[0];
     assert_eq!(cand.provider, "keiyoushi");
     assert!(cand.title.contains("Volume 03 (Ch. 18-20)"));

@@ -943,28 +943,20 @@ impl Stores {
     /// The jar hashes a store publishes in `release-assets.json` beside its index.
     /// Optional: without the file, extensions are checked by signature alone.
     async fn hashes(&self, index_url: &str) -> HashMap<String, String> {
-        #[derive(Deserialize)]
-        struct Assets {
-            jar: Option<Asset>,
-        }
-        #[derive(Deserialize)]
-        struct Asset {
-            sha256: String,
-        }
         let Ok(url) = Url::parse(index_url).and_then(|base| base.join("release-assets.json")) else {
             return HashMap::new();
         };
         match self.fetch(url.as_str(), None).await {
-            Ok(Fetched::Body { bytes, .. }) => match serde_json::from_slice::<HashMap<String, Assets>>(&bytes) {
-                Ok(assets) => assets.into_iter().filter_map(|(pkg, a)| Some((pkg, a.jar?.sha256.to_lowercase()))).collect(),
+            Ok(Fetched::Body { bytes, .. }) => match parse_jar_hashes(&bytes) {
+                Ok(assets) => assets,
                 Err(e) => {
-                    tracing::warn!("ignoring an unreadable {url}: {e}");
+                    tracing::warn!("Unreadable extension asset index at line {}", e.line());
                     HashMap::new()
                 }
             },
             Ok(_) => HashMap::new(),
-            Err(e) => {
-                tracing::warn!("no jar hashes for this store: {e}");
+            Err(_) => {
+                tracing::warn!("No JAR hashes available for this store");
                 HashMap::new()
             }
         }
@@ -972,6 +964,30 @@ impl Stores {
 }
 
 // ---------- helpers ----------
+
+// Stores may mix release metadata with package records. A malformed advertised
+// digest must still fail the normal check_jar comparison, never become optional.
+fn parse_jar_hashes(bytes: &[u8]) -> serde_json::Result<HashMap<String, String>> {
+    let assets: HashMap<String, serde_json::Value> = serde_json::from_slice(bytes)?;
+    let mut hashes = HashMap::new();
+    for (pkg, asset) in assets {
+        if let Some(jar) = asset.get("jar").filter(|jar| !jar.is_null()) {
+            let digest = jar.get("sha256").and_then(|v| v.as_str()).unwrap_or_default();
+            hashes.insert(pkg, digest.to_ascii_lowercase());
+        }
+    }
+    Ok(hashes)
+}
+
+#[test]
+fn mixed_manifest_preserves_package_checks() {
+    let hashes = parse_jar_hashes(br#"{
+        "version":"v1", "a":{"jar":{"sha256":"ABC"}}, "b":{"jar":{"sha256":4}}
+    }"#).unwrap();
+    assert_eq!(hashes["a"], "abc");
+    assert_eq!(hashes["b"], "");
+    assert!(!hashes.contains_key("version"));
+}
 
 fn no_store() -> AppError {
     AppError::new(404, "unknown_store", "No such store")

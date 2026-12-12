@@ -106,7 +106,9 @@ impl ReleaseProvider for KeiyoushiReleaseProvider {
             }
 
             let series_title_query = query.series_title.clone();
-            let target_vol = query.target_volume;
+            let Some(target) = query.target_volume.filter(|n| n.is_finite() && *n > 0.0) else {
+                return Ok(Vec::new());
+            };
 
             let chapters: Vec<ChapterRow> = self
                 .db
@@ -116,8 +118,8 @@ impl ReleaseProvider for KeiyoushiReleaseProvider {
                          FROM chapters c
                          JOIN manga m ON c.manga_id = m.id
                          JOIN sources s ON m.source_id = s.id
-                         WHERE lower(m.title) LIKE '%' || lower(?1) || '%'
-                         ORDER BY c.chapter_number ASC LIMIT 200",
+                         WHERE m.title = ?1 COLLATE NOCASE
+                         ORDER BY c.manga_id, c.chapter_number, c.id",
                     )?;
 
                     let rows = stmt.query_map([&series_title_query], |r| {
@@ -144,74 +146,69 @@ impl ReleaseProvider for KeiyoushiReleaseProvider {
 
             let mut candidates = Vec::new();
 
-            // Group chapters by volume if volume numbers are present
-            let mut vol_chapters: std::collections::HashMap<i64, Vec<ChapterRow>> =
-                std::collections::HashMap::new();
-            for ch in chapters {
-                if let Some(vol) = ch.volume_number {
-                    vol_chapters.entry(vol.round() as i64).or_default().push(ch);
+            // A chapter range belongs to exactly one source manga and translation group.
+            let mut groups = std::collections::BTreeMap::new();
+            for chapter in chapters {
+                if chapter.volume_number.is_some_and(|n| (n - target).abs() < 0.001) {
+                    groups.entry((chapter.manga_id, chapter.scanlator.clone()))
+                        .or_insert_with(Vec::new).push(chapter);
                 }
             }
+            let volume = format!("{target:02}");
+            for ((manga_id, scanlator), chs) in groups {
+                let chapter_count = chs.len();
+                let first_ch = chs.first().map(|c| c.chapter_number.unwrap_or(0.0)).unwrap_or(0.0);
+                let last_ch = chs.last().map(|c| c.chapter_number.unwrap_or(0.0)).unwrap_or(0.0);
+                let source_name = chs.first().map(|c| c.source_name.as_str()).unwrap_or("Extension");
 
-            // If targeting a specific volume, check if extension has chapters for this volume
-            if let Some(target) = target_vol {
-                let target_int = target.round() as i64;
-                if let Some(chs) = vol_chapters.get(&target_int) {
-                    let chapter_count = chs.len();
-                    let first_ch = chs.first().map(|c| c.chapter_number.unwrap_or(0.0)).unwrap_or(0.0);
-                    let last_ch = chs.last().map(|c| c.chapter_number.unwrap_or(0.0)).unwrap_or(0.0);
-                    let source_name = chs.first().map(|c| c.source_name.as_str()).unwrap_or("Extension");
-                    let scanlator = chs.first().and_then(|c| c.scanlator.clone());
+                let title = format!(
+                    "{} Volume {} (Ch. {}-{}) [{}]",
+                    query.series_title, volume, first_ch, last_ch, source_name
+                );
 
-                    let title = format!(
-                        "{} Volume {:02} (Ch. {}-{}) [{}]",
-                        query.series_title, target_int, first_ch, last_ch, source_name
-                    );
+                let (match_type, _, _, _) = match_volume_number(&title, Some(target));
+                let (_confidence, _confidence_reason) = evaluate_candidate_confidence(
+                    &title,
+                    &query.series_title,
+                    &[],
+                    Some(target),
+                    match_type,
+                    false, // Scans from extension
+                    false,
+                    "keiyoushi",
+                    None,
+                    "en",
+                );
 
-                    let (match_type, _, _, _) = match_volume_number(&title, Some(target));
-                    let (_confidence, _confidence_reason) = evaluate_candidate_confidence(
-                        &title,
-                        &query.series_title,
-                        &[],
-                        Some(target),
-                        match_type,
-                        false, // Scans from extension
-                        false,
-                        "keiyoushi",
-                        None,
-                        "en",
-                    );
+                // Extension chapter coverage receives a baseline score (e.g. 75.0)
+                let score = 75.0;
+                let score_explanation = format!(
+                    "Chapter coverage from extension source '{source_name}': {chapter_count} chapters (Ch. {first_ch}-{last_ch})"
+                );
 
-                    // Extension chapter coverage receives a baseline score (e.g. 75.0)
-                    let score = 75.0;
-                    let score_explanation = format!(
-                        "Chapter coverage from extension source '{source_name}': {chapter_count} chapters (Ch. {first_ch}-{last_ch})"
-                    );
-
-                    candidates.push(ReleaseCandidate {
-                        candidate_id: format!("keiyoushi:{}:vol-{}", source_name.to_lowercase(), target_int),
-                        provider: "keiyoushi".to_string(),
-                        provider_item_id: format!("vol-{}", target_int),
-                        title: title.clone(),
-                        raw_title: title,
-                        match_type,
-                        target_volume: Some(target),
-                        target_chapter: None,
-                        size_bytes: None,
-                        uploader: scanlator,
-                        is_trusted: false,
-                        is_digital: false,
-                        score,
-                        score_explanation,
-                        download_url: None,
-                        magnet_url: None,
-                        info_hash: None,
-                        seeders: None,
-                        leechers: None,
-                        published_at: chs.last().map(|c| c.date),
-                        ..Default::default()
-                    });
-                }
+                candidates.push(ReleaseCandidate {
+                    candidate_id: format!("keiyoushi:{manga_id}:{}:vol-{target}", chs[0].id),
+                    provider: "keiyoushi".to_string(),
+                    provider_item_id: format!("{manga_id}:{}:vol-{target}", chs[0].id),
+                    title: title.clone(),
+                    raw_title: title,
+                    match_type,
+                    target_volume: Some(target),
+                    target_chapter: None,
+                    size_bytes: None,
+                    uploader: scanlator,
+                    is_trusted: false,
+                    is_digital: false,
+                    score,
+                    score_explanation,
+                    download_url: None,
+                    magnet_url: None,
+                    info_hash: None,
+                    seeders: None,
+                    leechers: None,
+                    published_at: chs.last().map(|c| c.date),
+                    ..Default::default()
+                });
             }
 
             Ok(candidates)
