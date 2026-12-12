@@ -11,7 +11,6 @@ mod cover;
 pub mod duplicates;
 pub mod komf;
 pub mod komga;
-pub mod shelf;
 pub mod mangabaka;
 pub mod metadata;
 pub mod metadata_review;
@@ -24,6 +23,7 @@ pub mod publication_metadata;
 pub mod publisher;
 pub mod receipts;
 pub mod recovery;
+pub mod shelf;
 pub mod staging;
 pub mod validation;
 

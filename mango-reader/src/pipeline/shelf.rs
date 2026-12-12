@@ -5,6 +5,27 @@ use crate::release::{classify_komga_book, determine_series_context, ReleaseUnit}
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
+pub(crate) fn classified_units(
+    books: &[KomgaBook],
+) -> impl Iterator<Item = (ReleaseUnit, Option<f64>)> + '_ {
+    let context = determine_series_context(books.iter().map(|b| {
+        (
+            b.name.as_str(),
+            b.metadata.as_ref().and_then(|m| m.title.as_deref()),
+        )
+    }));
+    books.iter().map(move |b| {
+        let meta = b.metadata.as_ref();
+        classify_komga_book(
+            &b.name,
+            meta.and_then(|m| m.title.as_deref()),
+            meta.and_then(|m| m.number.as_deref()),
+            b.number,
+            context,
+        )
+    })
+}
+
 pub fn books(series: KomgaSeries, books: Vec<KomgaBook>) -> Result<Value> {
     if books.iter().any(|b| {
         b.series_id != series.id || b.library_id.as_deref() != Some(series.library_id.as_str())
@@ -13,23 +34,9 @@ pub fn books(series: KomgaSeries, books: Vec<KomgaBook>) -> Result<Value> {
             "Komga returned books from a different series or library.",
         ));
     }
-    let context = determine_series_context(books.iter().map(|b| {
-        (
-            b.name.as_str(),
-            b.metadata.as_ref().and_then(|m| m.title.as_deref()),
-        )
-    }));
     let mut counts = HashMap::new();
     let mut units = HashMap::new();
-    for b in &books {
-        let meta = b.metadata.as_ref();
-        let (kind, number) = classify_komga_book(
-            &b.name,
-            meta.and_then(|m| m.title.as_deref()),
-            meta.and_then(|m| m.number.as_deref()),
-            b.number,
-            context,
-        );
+    for (b, (kind, number)) in books.iter().zip(classified_units(&books)) {
         if let Some(n) = number {
             *counts.entry((kind as u8, n.to_bits())).or_insert(0usize) += 1;
         }

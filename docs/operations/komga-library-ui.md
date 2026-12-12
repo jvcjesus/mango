@@ -35,3 +35,5 @@ For English series, Compare metadata runs the existing normalization preview. Th
 The missing-volume preview uses the existing ID-based dry run only when saved volumes agree with classified Komga books. It rejects ambiguous ownership, repeated numbers and conflicting links. Check sources and approve acquisitions separately. No catalog import or book lookup queues a download.
 
 Notifications includes an action-only preset. It updates the draft preferences until Save is pressed. It leaves delivery settings and event history intact.
+
+Library inspection and volume reconciliation share the same release classifier. A Komga sort number is insufficient evidence of a volume. Chapter, unclassified and repeated volume entries put the volume check into review and suppress new missing-volume suggestions. This avoids treating a chapter as a replacement for an absent volume. Saved checks from older versions retain their previous result until a recheck runs.

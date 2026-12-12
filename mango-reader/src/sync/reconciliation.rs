@@ -686,29 +686,56 @@ pub async fn reconcile_series(
                             rusqlite::params![new_id, mid, old],
                         )?;
                         Ok(())
-                    }).await?;
+                    })
+                    .await?;
                 }
                 komga_fetch_succeeded = true;
-                for b in &books {
-                    let vol_num = if b.number > 0.0 {
-                        Some(b.number)
-                    } else {
-                        crate::release::parse_volume(&b.name)
-                    };
-                    if let Some(v) = vol_num {
-                        if !owned_volumes.iter().any(|&ov: &f64| (ov - v).abs() < 0.001) {
-                            owned_volumes.push(v);
+                // Komga's numeric sort order alone cannot establish volume ownership.
+                let mut indexed_volumes = Vec::new();
+                let mut uncertain = false;
+                for unit in crate::pipeline::shelf::classified_units(&books) {
+                    match unit {
+                        (crate::release::ReleaseUnit::Volume, Some(v))
+                            if v.is_finite() && v >= 0.0 =>
+                        {
+                            if indexed_volumes.iter().any(|&n: &f64| (n - v).abs() < 0.001) {
+                                uncertain = true;
+                            } else {
+                                indexed_volumes.push(v);
+                            }
+                            if !owned_volumes.iter().any(|&n| (n - v).abs() < 0.001) {
+                                owned_volumes.push(v);
+                            }
                         }
+                        _ => uncertain = true,
                     }
                 }
-                owned_volumes.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                owned_volumes.sort_by(f64::total_cmp);
+                if uncertain {
+                    let mut summary = build_review_required(
+                        &series_id, target, &edition, owned_volumes,
+                        "Komga contains chapters, unclear units or repeated volume numbers. Review books before planning volumes.".into(),
+                        current_time,
+                    );
+                    summary.komga_series_id = Some(verified_id);
+                    if let Some(prior) = previous.filter(|p| {
+                        p.komga_series_id == summary.komga_series_id && p.edition == edition
+                    }) {
+                        summary.mangabaka_id = prior.mangabaka_id;
+                        summary.collection_id = prior.collection_id;
+                    }
+                    summary.display_status = summary.compute_display_status();
+                    let saved = summary.clone();
+                    db.call(move |conn| save_reconciliation(conn, &saved))
+                        .await?;
+                    return Ok(summary);
+                }
 
                 // Never infer receipt identity from a matching title and volume alone.
                 if let Some(mid) = m_id_opt {
                     verify_pending_receipts(db, kc, mid, &verified_id, &target.title).await?;
                 }
                 let m_id_for_sync = m_id_opt;
-                let books_clone = books.clone();
                 let title_for_sync = target.title.clone();
                 let _ = db
                     .call(move |conn| {
@@ -733,18 +760,9 @@ pub async fn reconcile_series(
 
                         for (_rcpt_id, can_path, vol_opt) in verified_receipts {
                             let file_exists = std::path::Path::new(&can_path).is_file();
-                            let in_komga = vol_opt
-                                .map(|v| {
-                                    books_clone.iter().any(|b| {
-                                        let b_num = if b.number > 0.0 {
-                                            Some(b.number)
-                                        } else {
-                                            crate::release::parse_volume(&b.name)
-                                        };
-                                        b_num.map(|bn| (bn - v).abs() < 0.001).unwrap_or(false)
-                                    })
-                                })
-                                .unwrap_or(false);
+                            let in_komga = vol_opt.is_some_and(|v| {
+                                indexed_volumes.iter().any(|&n| (n - v).abs() < 0.001)
+                            });
 
                             if !file_exists && !in_komga {
                                 let _ = crate::pipeline::receipts::update_receipt_verification(
@@ -2911,6 +2929,38 @@ mod tests {
         crate::db::migrate(&mut conn).unwrap();
         let db = Db::open(std::path::Path::new(":memory:")).unwrap();
         (db, conn)
+    }
+
+    #[tokio::test]
+    async fn chapter_numbers_do_not_create_volume_ownership_or_acquisition_gaps() {
+        let (db, _) = setup_test_db();
+        let app = Router::new().route(
+            "/api/v1/series/mixed/books",
+            get(|| async {
+                Json(json!({"content": [
+                {"id": "v", "seriesId": "mixed", "name": "Volume 2", "number": 1},
+                {"id": "c", "seriesId": "mixed", "name": "Chapter 17", "number": 17}
+            ], "last": true}))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Some(format!("http://{}", listener.local_addr().unwrap()));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let kc = KomgaClient::new(reqwest::Client::new(), url.clone(), None);
+        let mb = MangaBakaClient::new(reqwest::Client::new(), url, None);
+        let target = ReconciliationTarget {
+            manga_id: None,
+            komga_series_id: Some("mixed".into()),
+            title: "Example".into(),
+            edition: None,
+        };
+        let summary = reconcile_series(&db, Some(&kc), &mb, &target)
+            .await
+            .unwrap();
+        server.abort();
+        assert_eq!(summary.status, ReconciliationStatus::ReviewRequired);
+        assert_eq!(summary.owned_volumes, vec![2.0]);
+        assert!(summary.missing_volumes.is_empty());
     }
 
     #[tokio::test]
