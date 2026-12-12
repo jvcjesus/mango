@@ -32,9 +32,26 @@
       {result.totalSeries} series · {result.dryRunUpdates} proposed updates · {result.skipped} skipped · {result.errors} errors. No tracker changes made.
     {:else}Preview records a local audit without updating trackers.{/if}
   </p>
+  {#if result?.records?.length}
+    <ul>
+      {#each result.records.filter(r => !['no_change', 'skipped_untouched'].includes(r.category)) as record}
+        <li>
+          <strong>{record.komgaSeriesTitle}</strong> · {record.tracker === 'anilist' ? 'AniList' : 'MangaBaka'}
+          {#if ['would_update', 'dry_run_would_update'].includes(record.category)}
+            <div>{record.dimension || 'Progress'} {record.oldProgress ?? 'Unknown'} → {record.newProgress ?? 'Unknown'}</div>
+          {:else}
+            <div>{record.category.replaceAll('_', ' ')}</div>
+          {/if}
+        </li>
+      {/each}
+    </ul>
+    <a href="#/settings/trackers">Review sync history and matches</a>
+  {/if}
 </details>
 
 <style>
+  ul { max-height: 18rem; overflow: auto; padding: 0; list-style: none; }
+  li { padding: .5rem; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
   details { margin-block: .75rem; padding: .75rem 1rem; border: 1px solid var(--line); border-radius: .75rem; }
   summary { cursor: pointer; font-weight: 600; }
   p { margin-block: .75rem; color: var(--muted); }

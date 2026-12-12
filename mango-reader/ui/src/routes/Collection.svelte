@@ -1,7 +1,8 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { get, getFollowedReconciliations, message, reconcileManga, type ReconciliationSummary } from '../lib/api';
-  import { collectionRows, fields, matchesText, readerBase, type Inventory } from '../lib/collection';
+  import { getSyncMappings, type TrackerMapping, get, getFollowedReconciliations, message, reconcileManga, type ReconciliationSummary } from '../lib/api';
+  import SeriesTools from '../lib/SeriesTools.svelte';
+  import { trackerIndex, resolved, collectionRows, fields, matchesText, readerBase, type Inventory } from '../lib/collection';
   import { route } from '../lib/router.svelte';
   import { ago } from '../lib/util';
   import Icon from '../lib/Icon.svelte';
@@ -9,6 +10,19 @@
   import LibraryNav from '../lib/LibraryNav.svelte';
 
   let data = $state<Inventory>({ libraries: [] });
+  let mappings = $state<TrackerMapping[] | null>(null);
+  let linksOnly = $state(false);
+  let filtersOpen = $state(false);
+  let covers = $state(true);
+  function view(asCovers: boolean) {
+    covers = asCovers;
+    try { localStorage.setItem('mango.libraryLayout', covers ? 'covers' : 'list'); } catch { /* session only */ }
+  }
+  let expanded = $state('');
+  const index = $derived(trackerIndex(mappings ?? []));
+  function updateMatch(saved: TrackerMapping) {
+    mappings = [...(mappings ?? []).filter(m => m.komgaSeriesId !== saved.komgaSeriesId || m.tracker !== saved.tracker), saved];
+  }
   let checks = $state<ReconciliationSummary[]>([]);
   let loading = $state(true);
   let error = $state('');
@@ -32,6 +46,7 @@
     (language === 'All' || row.language === language) &&
     (!genre || row.metadata?.genres.includes(genre)) &&
     matchesText(row.title, row.metadata, search) &&
+    (!linksOnly || !mappings || !resolved(index.get(row.id)?.anilist) || !resolved(index.get(row.id)?.mangabaka)) &&
     (!missingOnly || row.check?.status === 'missing_volume')));
   const matching = $derived.by(() => {
     const rows = scoped.filter(row => !field || (field === 'any'
@@ -43,7 +58,7 @@
   function clearFilters() {
     field = genre = search = '';
     language = 'All';
-    missingOnly = false;
+    linksOnly = missingOnly = false;
   }
   const reviewed = $derived(new Set(inventory.review.map(r => r.komgaSeriesId)));
   const empty = $derived(inventory.rows.filter(row => row.books === 0 && !reviewed.has(row.id)));
@@ -52,7 +67,9 @@
   async function load() {
     loading = true;
     error = '';
-    const [live, saved] = await Promise.allSettled([get<Inventory>('/library/komga'), getFollowedReconciliations()]);
+    const [live, saved, links] = await Promise.allSettled([get<Inventory>('/library/komga'), getFollowedReconciliations(), getSyncMappings()]);
+    mappings = links.status === 'fulfilled' ? links.value : null;
+    if (!mappings) linksOnly = false;
     if (live.status === 'fulfilled') data = live.value;
     else {
       data = { libraries: [] };
@@ -85,6 +102,7 @@
   }
 
   onMount(() => {
+    try { covers = localStorage.getItem('mango.libraryLayout') !== 'list'; } catch { /* optional */ }
     try { reader = address = readerBase(localStorage.getItem('mango.readerBase') || ''); } catch { /* optional */ }
     void load();
   });
@@ -94,11 +112,11 @@
   <header>
     <div>
       <h1 class="display">Library</h1>
-      <p class="muted">Books indexed by Komga. Find tracked titles in <a href="#/lists">Lists</a>.</p>
     </div>
     <button class="btn" disabled={loading || !!checking} onclick={load}><Icon name="refresh" size={16} /> Refresh</button>
   </header>
   <LibraryNav />
+  {#if result}<p role="status">{result}</p>{/if}
   {#if error}<p role="alert">{error} <a href="#/settings/komga">Komga settings</a></p>{/if}
   {#each data.libraries as lib}
     {#if lib.series === null}<p role="alert">{lib.language} inventory unavailable. Totals exclude this library. <a href="#/settings/komga">Check connection</a></p>{/if}
@@ -108,7 +126,7 @@
   {:else if review}
     <h2 class="display">Check matches</h2>
     <p class="muted">Recheck a series to compare its books with MangaBaka. This does not download books or send reading progress.</p>
-    {#if result}<p role="status">{result}</p>{/if}
+
     {#each inventory.review as row (row.seriesId)}
       <article>
         <div>
@@ -133,8 +151,27 @@
         <p>No saved matches need review.</p>
       {/if}
   {:else}
-    <div class="tools-row">
+    <div class="metrics">
+      <button class:chosen={!field && !missingOnly && !linksOnly} onclick={clearFilters}>
+        <strong>{owned.reduce((total, row) => total + row.books, 0)} books</strong>
+        <span>{owned.length} series in Komga</span>
+      </button>
+      <button class:chosen={missingOnly} onclick={() => { clearFilters(); missingOnly = true; }}>
+        <strong>{owned.filter(r => r.check?.status === 'missing_volume').length} series</strong>
+        <span>Missing volumes</span>
+      </button>
+      <button class:chosen={!!field} onclick={() => { clearFilters(); field = 'any'; }}>
+        <strong>{owned.filter(r => r.gaps.length).length} series</strong>
+        <span>Metadata gaps</span>
+      </button>
+      <button disabled={!mappings} class:chosen={linksOnly} onclick={() => { clearFilters(); linksOnly = true; }}>
+        <strong>{mappings ? owned.filter(r => !resolved(index.get(r.id)?.anilist) || !resolved(index.get(r.id)?.mangabaka)).length + ' series' : 'Unavailable'}</strong>
+        <span>Tracker links to check</span>
+      </button>
+    </div>
+    <div class="tools-row" class:filtersOpen>
       <input type="search" aria-label="Search Komga titles" placeholder="Title, creator, publisher or tag" bind:value={search} />
+      <button class="btn filters" aria-expanded={filtersOpen} onclick={() => filtersOpen = !filtersOpen}>Filters</button>
       <select aria-label="Library language" bind:value={language}>
         <option value="All">All libraries</option>
         {#each data.libraries as lib}<option value={lib.language}>{lib.language}</option>{/each}
@@ -155,19 +192,23 @@
         <option value="books">Most books</option>
         <option value="gaps">Most metadata gaps</option>
       </select>
-      <button class="btn pill" aria-pressed={missingOnly} class:spot={missingOnly} onclick={() => missingOnly = !missingOnly}>Missing volumes</button>
-      {#if search || genre || field || language !== 'All' || missingOnly}
+
+      {#if search || genre || field || language !== 'All' || missingOnly || linksOnly}
         <button class="btn" onclick={clearFilters}>Clear filters</button>
       {/if}
     </div>
     <div class="summary">
       <strong>{matching.length} series · {matching.reduce((sum, row) => sum + row.books, 0)} books</strong>
+      <div class="actions" role="group" aria-label="Library layout">
+        <button class="btn pill" class:spot={covers} aria-pressed={covers} onclick={() => view(true)}>Covers</button>
+        <button class="btn pill" class:spot={!covers} aria-pressed={!covers} onclick={() => view(false)}>Details</button>
+      </div>
       {#if reviewCount}<a href="#/library?view=review">{reviewCount} to check</a>{/if}
     </div>
     {#if field}
       <p class="muted">These fields are missing in the Komga index. Check the edition before changing metadata. <a href="#/settings/maintenance">Library maintenance</a></p>
     {/if}
-    <details>
+    <details class="reader-setup">
       <summary>{reader ? 'Change Komga reader address' : 'Set up reading in Komga'}</summary>
       <p>Enter the Komga home address you use in this browser. Leave it blank to remove the link.</p>
       <form onsubmit={(event) => { event.preventDefault(); saveReader(); }}>
@@ -176,15 +217,29 @@
       </form>
       {#if invalid}<p role="alert">Use an HTTP or HTTPS address without credentials, query or fragment.</p>{/if}
     </details>
+    <div class="shelf" class:covers>
     {#each matching.slice(0, visible) as row (row.id)}
-      <article>
+      {@const links = index.get(row.id)}
+      {@const compact = covers && expanded !== row.id}
+      <article class:compact>
         <div class="identity">
-          <div class="art"><Cover src={row.check?.mangaId ? 'api/manga/' + row.check.mangaId + '/cover' : null} title={row.title} /></div>
+          <div class="art"><Cover src={'api/library/komga/' + encodeURIComponent(row.id) + '/cover'} title={row.title} /></div>
           <div>
             <strong>{row.title}</strong>
             <small>{row.language} · {row.books} {row.books === 1 ? 'book' : 'books'}</small>
+            {#if compact}
+              {#if row.check}<small>{row.check.edition}</small>{/if}
+              {#if field && row.gaps.length}<small>Missing {row.gaps.join(', ').toLowerCase()}</small>{/if}
+              {#if linksOnly}<small>{[!resolved(links?.anilist) && 'AniList', !resolved(links?.mangabaka) && 'MangaBaka'].filter(Boolean).join(' · ')} unconfirmed</small>{/if}
+            {:else}
+            {#if mappings}
+              <small>{resolved(links?.anilist) ? 'AniList linked' : 'AniList unconfirmed'} · {resolved(links?.mangabaka) ? 'MangaBaka linked' : 'MangaBaka unconfirmed'}</small>
+            {/if}
+            {#if row.check}<small>{row.check.edition} · Checked {ago(row.check.lastReconciledAt)}</small>
+            {:else if !row.conflict}<small>Volume coverage unchecked</small>{/if}
             {#if row.metadata?.creators.length}<small>{row.metadata.creators.join(', ')}</small>{/if}
             {#if row.gaps.length}<p class="gap">Missing {row.gaps.join(' · ').toLowerCase()}</p>{/if}
+            {/if}
             {#if row.check?.status === 'missing_volume'}
               <p>Missing volumes {row.check.missingVolumes.join(', ')}</p>
             {:else if row.conflict || (row.check && row.check.status !== 'up_to_date')}
@@ -193,10 +248,16 @@
           </div>
         </div>
         <div class="actions">
-          {#if row.check?.mangaId}<a class="btn" href="#/title/{row.check.mangaId}">Manage series</a>{/if}
-          {#if reader}<a class="btn spot" target="_blank" rel="noreferrer" href="{reader}/series/{encodeURIComponent(row.id)}">Open in Komga</a>{/if}
+          <button class="btn spot" aria-expanded={expanded === row.id}
+            onclick={() => expanded = expanded === row.id ? '' : row.id}>{expanded === row.id ? 'Close' : 'Manage'}</button>
+          {#if reader && !compact}<a class="btn spot" target="_blank" rel="noreferrer" href="{reader}/series/{encodeURIComponent(row.id)}">Open in Komga</a>{/if}
         </div>
-        {#if row.metadata}
+        {#if expanded === row.id}
+          <SeriesTools {row} mappings={mappings ? links ?? {} : null} updated={updateMatch}
+            checking={!!checking} recheck={() => row.check && recheck(row.check)} />
+          {#if row.check?.mangaId}<a href="#/title/{row.check.mangaId}">Series and sources</a>{/if}
+        {/if}
+        {#if row.metadata && !compact}
           {@const meta = row.metadata}
           <details class="metadata">
             <summary>Metadata{meta.publisher ? ' · ' + meta.publisher : ''}{meta.genres.length ? ' · ' + meta.genres.slice(0, 3).join(', ') : ''}</summary>
@@ -216,6 +277,7 @@
     {:else}
       {#if !error}<p>{owned.length ? 'No titles match these filters.' : 'No books returned by the available libraries.'}</p>{/if}
     {/each}
+    </div>
     {#if matching.length > visible}
       <button class="btn" onclick={() => visible += 60}>Show more ({matching.length - visible} remaining)</button>
     {/if}
@@ -236,11 +298,46 @@
   .gap { font-size: .86rem; font-weight: 600; }
   .tools-row select { max-width: 100%; }
   .identity { flex-wrap: nowrap; gap: 1rem; }
-  .art { flex: 0 0 3rem; }
+  .shelf { display: grid; gap: .9rem; grid-template-columns: minmax(0, 1fr); }
+  .covers { grid-template-columns: repeat(auto-fill, minmax(min(100%, 11rem), 1fr)); }
+  .covers article:not(.compact) { grid-column: 1 / -1; }
+  .compact { display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: 1fr auto; align-items: start; padding: .7rem; }
+  .compact .identity { display: block; }
+  .compact .art { margin-bottom: .75rem; }
+  .compact .actions button { width: 100%; }
+  .compact .identity strong { line-height: 1.3; }
+  @media (max-width: 480px) {
+    .covers { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .55rem; }
+    .compact { padding: .5rem; }
+  }
+  .art { flex: 0 0 5rem; }
+  .metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: .6rem; }
+  .metrics button { border-radius: 1rem; padding: 1rem; text-align: left; border: 1px solid var(--line); color: inherit; background: var(--surface); cursor: pointer; }
+  .metrics strong, .metrics span { display: block; }
+  .metrics strong { font-size: 1.3rem; }
+  .metrics span { font-size: .87rem; color: var(--muted); margin-top: .25rem; }
+  .metrics .chosen { box-shadow: inset 0 0 0 2px currentColor; }
+  @media (max-width: 720px) { .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+
   small { display: block; color: var(--muted); margin-top: .3rem; }
   p { margin: .3rem 0; overflow-wrap: anywhere; }
   summary { cursor: pointer; color: var(--muted); }
   a:not(.btn) { text-decoration: underline; text-underline-offset: .18em; }
   input, select { background: var(--surface); color: var(--ink); border: 1px solid var(--line); border-radius: .8rem; padding: .75rem; }
+  .filters { display: none; }
+  .reader-setup { grid-row: auto; order: 1; }
+  @media (max-width: 720px) {
+    .collection { gap: .7rem; }
+    header > div { flex: 1 1 auto; }
+    .tools-row input { flex: 1 1 9rem; }
+    .filters { display: block; }
+    .tools-row:not(.filtersOpen) select { display: none; }
+    .metrics button { padding: .65rem; }
+    .metrics strong { font-size: 1.05rem; }
+    .metrics span { font-size: .78rem; }
+    .summary { font-size: .8rem; }
+    .summary .actions { gap: .2rem; }
+    .summary button { font-size: .78rem; padding: .4rem .6rem; }
+  }
   h1, h2 { margin: 0; }
 </style>

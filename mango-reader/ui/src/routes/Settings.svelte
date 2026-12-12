@@ -1319,13 +1319,33 @@
     }
   }
 
+  let namingVersion = 0;
+  $effect(() => {
+    void targetSeries;
+    void namingLibraryId;
+    namingVersion++;
+    namingReport = null;
+    namingError = null;
+    namingAuditing = false;
+    selectedNamingBookIds = new Set();
+  });
+
   async function handleRunNamingAudit() {
+    const request = ++namingVersion;
+    if (targetSeries && !analysisLibrary) return;
     namingAuditing = true;
     namingError = null;
     namingReport = null;
     selectedNamingBookIds = new Set();
     try {
-      namingReport = await runNamingAudit(namingLibraryId || undefined);
+      const report = await runNamingAudit((targetSeries ? analysisLibrary : namingLibraryId) || undefined, targetSeries || undefined);
+      if (request !== namingVersion) return;
+      if (targetSeries && (report.libraryId !== analysisLibrary || report.totalSeries !== 1 ||
+          report.items.some(item => item.seriesId !== targetSeries))) {
+        namingError = 'No consistent audit for this series. Check the Komga connection.';
+        return;
+      }
+      namingReport = report;
       // Pre-select all safe items that are not already canonical
       const safeIds = new Set<string>();
       if (namingReport && namingReport.items) {
@@ -1335,15 +1355,13 @@
           }
         }
       }
-      selectedNamingBookIds = safeIds;
+      if (!targetSeries) selectedNamingBookIds = safeIds;
       toast.success(`Naming audit complete: ${namingReport.totalBooks} books analyzed.`);
       await loadNamingBackups();
     } catch (e: any) {
-      const msg = e?.message || 'Failed to execute naming audit.';
-      namingError = msg;
-      toast.error(msg);
+      if (request === namingVersion) namingError = e?.message || 'Failed to execute naming audit.';
     } finally {
-      namingAuditing = false;
+      if (request === namingVersion) namingAuditing = false;
     }
   }
 
@@ -1414,22 +1432,43 @@
     }
   }
 
+  const targetSeries = $derived(rawSubroute === 'maintenance' ? route.query.get('series') : null);
+  const analysisLibrary = $derived(targetSeries ? pipeline.komga_library_id : maintenanceLibraryId);
+  let analysisVersion = 0;
+  $effect(() => {
+    // Changing scope invalidates both the saved selection and any pending response.
+    void targetSeries;
+    void analysisLibrary;
+    analysisVersion++;
+    analysisSummary = null;
+    selectedBookKeys = new Set();
+    maintenanceError = null;
+    maintenanceAnalyzing = false;
+  });
+
   async function handleRunDryRun() {
-    if (!maintenanceLibraryId) {
+    if (!analysisLibrary) {
       toast.error('Please select a library to analyze.');
       return;
     }
+    const request = ++analysisVersion;
     maintenanceAnalyzing = true;
     maintenanceError = null;
     analysisSummary = null;
     selectedBookKeys = new Set();
     try {
-      const summary = await runLibraryDryRun(maintenanceLibraryId);
+      const summary = await runLibraryDryRun(analysisLibrary, targetSeries || undefined);
+      if (request !== analysisVersion) return;
+      if (summary.libraryId !== analysisLibrary || (targetSeries &&
+          (summary.series.length !== 1 || summary.series[0].komgaSeriesId !== targetSeries))) {
+        maintenanceError = 'The requested series was not found in the selected library.';
+        return;
+      }
       analysisSummary = summary;
       const newSelected = new Set<string>();
       for (const s of summary.series) {
         for (const b of s.books) {
-          if (b.status === 'NEEDS_UPDATE') {
+          if (!targetSeries && b.status === 'NEEDS_UPDATE') {
             newSelected.add(`${s.komgaSeriesId}:${b.komgaBookId}`);
           }
         }
@@ -1437,10 +1476,9 @@
       selectedBookKeys = newSelected;
       toast.info(`Dry-run analysis complete: ${summary.needsUpdateCount} books need update, ${summary.alreadyNormalizedCount} already normalized, ${summary.skippedCount} skipped.`);
     } catch (e) {
-      maintenanceError = message(e);
-      toast.error(`Dry-run analysis failed: ${message(e)}`);
+      if (request === analysisVersion) maintenanceError = message(e);
     } finally {
-      maintenanceAnalyzing = false;
+      if (request === analysisVersion) maintenanceAnalyzing = false;
     }
   }
 
@@ -3604,12 +3642,19 @@
 
             <div class="set stack">
               <div class="what">
+                {#if targetSeries}
+                  <strong>Single series · English library</strong>
+                  <span>Komga ID {targetSeries} · Run a fresh comparison, then select individual books to correct.</span>
+                  <a href="#/settings/maintenance">Leave single-series review</a>
+                {:else}
                 <strong>Select Komga Library</strong>
                 <span>Choose a library for DRY RUN. Comics and Chinese libraries are skipped; only identifiable English Manga libraries are eligible.</span>
+                {/if}
               </div>
               <div class="how wide">
                 <div class="library-select-row">
-                  <select class="field grow" bind:value={maintenanceLibraryId}>
+                  {#if !targetSeries}
+                  <select class="field grow" disabled={maintenanceNormalizing} bind:value={maintenanceLibraryId}>
                     <option value="" disabled>Select a library…</option>
                     {#if komgaLibraries.length > 0}
                       {#each komgaLibraries as lib}
@@ -3621,10 +3666,11 @@
                       <option value="" disabled>Discover Komga libraries in Pipeline settings first</option>
                     {/if}
                   </select>
+                  {/if}
                   <button
                     class="btn spot"
                     onclick={handleRunDryRun}
-                    disabled={!maintenanceLibraryId || maintenanceAnalyzing || maintenanceNormalizing}
+                    disabled={!analysisLibrary || maintenanceAnalyzing || maintenanceNormalizing}
                   >
                     <Icon name={maintenanceAnalyzing ? 'spinner' : 'search'} size={16} />
                     {maintenanceAnalyzing ? 'Analyzing…' : 'Run Dry-Run Analysis'}
@@ -3684,6 +3730,7 @@
                     <Icon name={maintenanceNormalizing ? 'spinner' : 'check'} size={16} />
                     Normalize Selected ({selectedBookKeys.size})
                   </button>
+                  {#if !targetSeries}
                   <button
                     class="btn ink"
                     onclick={handleNormalizeBatch25}
@@ -3691,6 +3738,7 @@
                   >
                     Normalize Batch of 25
                   </button>
+                  {/if}
                 </div>
                 <span class="muted font-small">
                   REAL MUTATION: replaces canonical CBZ metadata, up to 25 books per batch. Verified full-file backups are retained for rollback.
@@ -3787,7 +3835,7 @@
                         <span class="status-badge status-{rec.status}">
                           {rec.status.toUpperCase()}
                         </span>
-                        <span class="hist-time">{ago(rec.normalizedAt * 1000)}</span>
+                        <span class="hist-time">{ago(rec.normalizedAt)}</span>
                       </div>
                       <div class="hist-path monospace font-small">{rec.canonicalPath}</div>
                       {#if rec.errorMessage}<p class="muted font-small">{rec.errorMessage}</p>{/if}
@@ -3833,23 +3881,25 @@
 
             <div class="set stack">
               <div class="what">
-                <strong>Select Komga Library</strong>
+                <strong>{targetSeries ? 'Single series · ' + targetSeries : 'Select Komga library'}</strong>
                 <span>Audit existing Komga titles against fork canonical standards without modifying files.</span>
               </div>
               <div class="how wide">
                 <div class="library-select-row">
+                  {#if !targetSeries}
                   <select class="field grow" bind:value={namingLibraryId}>
-                    <option value="">All Configured Manga Libraries</option>
+                    <option value="">Default English library</option>
                     {#if komgaLibraries.length > 0}
                       {#each komgaLibraries as lib}
                         <option value={lib.id}>{lib.name} ({lib.root})</option>
                       {/each}
                     {/if}
                   </select>
+                  {/if}
                   <button
                     class="btn spot"
                     onclick={handleRunNamingAudit}
-                    disabled={namingAuditing || namingApplying}
+                    disabled={namingAuditing || namingApplying || (!!targetSeries && !analysisLibrary)}
                   >
                     <Icon name={namingAuditing ? 'spinner' : 'search'} size={16} />
                     {namingAuditing ? 'Auditing…' : 'Run Naming Audit'}
@@ -4658,7 +4708,17 @@
 
         <section class="card">
           <h3>Notification Preferences</h3>
-          <p class="section-desc">Select which logical events trigger push notifications.</p>
+          <p class="section-desc">Choose which events reach your phone. All events stay in Mango.</p>
+          {#if ntfyConfig}
+            <button class="btn" disabled={ntfySaving} onclick={() => {
+              if (!ntfyConfig) return;
+              ntfyConfig.prefNewVolume = false;
+              ntfyConfig.prefReleaseAvailable = false;
+              ntfyConfig.prefAcquisitionComplete = false;
+              ntfyConfig.prefActionRequired = true;
+            }}>Only alert me when action is needed</button>
+            <p class="muted">Select Save to apply. This leaves delivery enabled or disabled as configured.</p>
+          {/if}
 
           <div class="set">
             <div class="what">

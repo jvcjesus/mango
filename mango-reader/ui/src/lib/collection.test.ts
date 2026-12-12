@@ -37,3 +37,26 @@ it('combines search terms across the title, creators, genres and tags', () => {
   expect(matchesText('Title', meta, 'AUTHOR title Drama period')).toBe(true);
   expect(matchesText('Title', meta, 'author horror')).toBe(false);
 });
+
+import { canPlan, resolved, trackerIndex, type IndexedBook, type LibraryRow } from './collection';
+import type { TrackerMapping } from './api';
+
+it('keeps mappings scoped to exact series IDs and rejects ambiguous matches', () => {
+  const mapping = {komgaSeriesId: 'k1', tracker: 'anilist', trackerId: '123', confidence: 'resolved'} as TrackerMapping;
+  const index = trackerIndex([mapping, {...mapping, komgaSeriesId: 'k2', confidence: 'ambiguous'}]);
+  expect(resolved(index.get('k1')?.anilist)).toBe(true);
+  expect(resolved(index.get('k2')?.anilist)).toBe(false);
+  expect(resolved(index.get('k1')?.mangabaka)).toBe(false);
+});
+
+it('blocks stale, ambiguous and mixed-unit volume planning', () => {
+  const row = {language: 'English', books: 1, check: {mangabakaId: 5, edition: 'standard',
+    status: 'missing_volume', ownedVolumes: [1], missingVolumes: [2]}} as LibraryRow;
+  const book = {number: 1, kind: 'volume'} as IndexedBook;
+  expect(canPlan(row, [book])).toBe(true);
+  expect(canPlan(row, [{...book, kind: 'chapter'}])).toBe(false);
+  expect(canPlan(row, [{...book, duplicate: true}])).toBe(false);
+  expect(canPlan(row, [{...book, number: 2}])).toBe(false);
+  expect(canPlan({...row, conflict: true}, [book])).toBe(false);
+  expect(canPlan({...row, language: 'Chinese'}, [book])).toBe(false);
+});

@@ -1,4 +1,4 @@
-import type { ReconciliationSummary } from './api';
+import type { ReconciliationSummary, TrackerMapping, SyncTarget } from './api';
 
 export type SeriesMetadata = {
   summary: string | null;
@@ -24,7 +24,7 @@ export function matchesText(title: string, meta: SeriesMetadata | undefined, que
 }
 
 export type Inventory = {
-  libraries: { language: string; series: { id: string; title: string; books: number; metadata?: SeriesMetadata }[] | null }[];
+  libraries: { language: string; libraryId?: string; series: { id: string; title: string; books: number; metadata?: SeriesMetadata }[] | null }[];
 };
 
 export function collectionRows(inventory: Inventory, checks: ReconciliationSummary[]) {
@@ -36,13 +36,13 @@ export function collectionRows(inventory: Inventory, checks: ReconciliationSumma
     byId.set(row.komgaSeriesId, group);
   }
   const seen = new Set<string>();
-  const rows = inventory.libraries.flatMap(({ language, series }) => (series ?? []).flatMap((book) => {
+  const rows = inventory.libraries.flatMap(({ language, libraryId, series }) => (series ?? []).flatMap((book) => {
     if (!book.id || seen.has(book.id)) return [];
     seen.add(book.id);
     const matches = byId.get(book.id) ?? [];
     const check = matches.length === 1 ? matches[0] : null;
     const gaps = book.metadata ? metadataGaps(book.metadata) : [];
-    return [{ ...book, language, check, gaps, conflict: matches.length > 1 }];
+    return [{ ...book, language, libraryId, check, gaps, conflict: matches.length > 1 }];
   }));
   const review = checks.filter((r) =>
     !r.komgaSeriesId || (byId.get(r.komgaSeriesId)?.length ?? 0) > 1 ||
@@ -59,4 +59,38 @@ export function readerBase(value: string) {
     if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) return '';
     return url.href.replace(/\/+$/, '');
   } catch { return ''; }
+}
+
+export type LibraryRow = ReturnType<typeof collectionRows>['rows'][number];
+export type IndexedBook = {
+  id: string; title: string; kind: 'volume' | 'chapter' | 'unknown'; number: number | null;
+  duplicate: boolean; naming: string; suggestion: string | null;
+};
+
+export function trackerIndex(rows: TrackerMapping[]) {
+  const index = new Map<string, Partial<Record<SyncTarget, TrackerMapping>>>();
+  for (const row of rows) {
+    const group = index.get(row.komgaSeriesId) ?? {};
+    group[row.tracker] = row;
+    index.set(row.komgaSeriesId, group);
+  }
+  return index;
+}
+
+export function resolved(mapping?: TrackerMapping) {
+  return mapping?.confidence === 'resolved' && !!mapping.trackerId?.trim();
+}
+
+export function canPlan(row: LibraryRow, books: IndexedBook[]) {
+  if (!row.check || row.check.status !== 'missing_volume' || !row.check.missingVolumes.length ||
+      row.conflict || row.language !== 'English' || !row.check.mangabakaId ||
+      !row.check.edition || row.books !== books.length || !books.length) return false;
+  const owned = new Set<number>();
+  for (const book of books) {
+    if (book.duplicate || book.kind !== 'volume' || !book.number || book.number <= 0) return false;
+    owned.add(book.number);
+  }
+  return row.check.ownedVolumes.length === owned.size &&
+    row.check.ownedVolumes.every(n => owned.has(n)) &&
+    row.check.missingVolumes.every(n => n > 0 && !owned.has(n));
 }

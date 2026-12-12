@@ -12,4 +12,8 @@
 <style>
   nav { display: flex; gap: .4rem; flex-wrap: wrap; }
   a { font-size: .84rem; }
+  @media (max-width: 520px) {
+    nav { gap: .25rem; }
+    a { font-size: .78rem; padding-inline: .55rem; }
+  }
 </style>

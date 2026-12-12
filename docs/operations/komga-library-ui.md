@@ -21,3 +21,17 @@ Use the Library metadata filter to see missing series summaries, publishers, lan
 The inventory projection uses Komga's display title with the folder name as fallback. Reconciliation identity stays tied to the series ID. The projection excludes deleted series, uses book-level credits, and combines book and series tags through the existing shared genre and tag policy. Book synopsis availability is recorded separately. Volume descriptions never fill missing series summaries. Language comes from metadata even when a library has a language label.
 
 This view makes no per-book requests or tracker writes. It does not change ComicInfo, metadata locks or the canonical library. Use an explicit maintenance preview before considering any file changes. Keep Chinese-library normalization separate until its metadata policy is validated.
+
+## Covers, books and series management
+
+Covers is the default layout. Details exposes edition, tracker and metadata fields across the list. The layout preference stays in this browser. The summary filters count series with saved volume gaps, incomplete indexed metadata, or one or more unconfirmed tracker links. Unchecked series do not count as complete.
+
+Manage loads the series from Komga on demand. Both thumbnails and book lists require administrator access and a matching series ID in a configured manga library. The thumbnail proxy accepts bounded raster responses. Book lists reject mismatched IDs, inconsistent counts and cross-library responses. Number collisions are checked separately for chapters and volumes. Two books sharing a number may be different editions. Investigate them before taking any action.
+
+The Trackers panel displays saved mappings and asks for confirmation before changing a local match. Progress previews in Lists show the proposed progress by tracker. A manual mapping influences future synchronization. It does not push progress immediately.
+
+For English series, Compare metadata runs the existing normalization preview. The correction link opens Maintenance with the exact series ID. Run a fresh preview and choose individual books. Changing scope clears old selections and ignores stale results. The single-series path also scopes naming audits. Existing confirmation, backup, validation and rollback rules apply. Never enable live changes on TEST.
+
+The missing-volume preview uses the existing ID-based dry run only when saved volumes agree with classified Komga books. It rejects ambiguous ownership, repeated numbers and conflicting links. Check sources and approve acquisitions separately. No catalog import or book lookup queues a download.
+
+Notifications includes an action-only preset. It updates the draft preferences until Save is pressed. It leaves delivery settings and event history intact.
