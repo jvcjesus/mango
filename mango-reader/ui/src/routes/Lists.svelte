@@ -18,6 +18,7 @@
     type AcquisitionPlan,
     type AcquisitionSourceOption,
   } from '../lib/api';
+  import { ago } from '../lib/util';
   import { onDestroy } from 'svelte';
   import { PlanningSession, parseRequestedVolumes, discoveredVolumes, SOURCE_OPTIONS_TIMEOUT_MS } from '../lib/planning';
   import { confirm } from '../lib/confirm.svelte';
@@ -434,6 +435,24 @@
         </button>
       </div>
     </div>
+
+    {#if data?.refreshStatuses?.length}
+      <section class="catalog-freshness" aria-label="Tracker catalog imports">
+        {#each data.refreshStatuses as provider (provider.tracker)}
+          <div>
+            <strong>{provider.tracker === 'anilist' ? 'AniList' : provider.tracker === 'mangabaka' ? 'MangaBaka' : provider.tracker}</strong>
+            <span>{provider.itemCount} entries</span>
+            {#if provider.lastRefreshedAt > 0}
+              <time datetime={new Date(provider.lastRefreshedAt * 1000).toISOString()}>
+                {provider.status === 'ok' ? 'Imported' : 'Last attempt'} {ago(provider.lastRefreshedAt)}
+              </time>
+            {:else}
+              <span>No refresh recorded</span>
+            {/if}
+          </div>
+        {/each}
+      </section>
+    {/if}
 
     <!-- Provider Refresh Notices if stale/error -->
     {#if data?.refreshStatuses}
@@ -1125,6 +1144,11 @@
 />
 
 <style>
+  .catalog-freshness { display: flex; flex-wrap: wrap; gap: .5rem; margin-block: .75rem; }
+  .catalog-freshness div { display: flex; flex: 1 1 17rem; flex-wrap: wrap; align-items: baseline; gap: .35rem .75rem; border: 1px solid var(--line); background: var(--surface); border-radius: .75rem; padding: .75rem 1rem; }
+  .catalog-freshness span, .catalog-freshness time { color: var(--muted); font-size: .875rem; }
+  .catalog-freshness time { margin-inline-start: auto; }
+
   .lists-page {
     padding: 24px;
     max-width: var(--page-max-width, 1560px);
