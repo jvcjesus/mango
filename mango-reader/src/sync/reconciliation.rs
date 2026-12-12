@@ -609,7 +609,8 @@ pub async fn reconcile_series(
             existing_komga_id
         } else if let Some(kc) = komga_client {
             // Search Komga series by title if komga_series_id was not explicitly supplied
-            if let Ok(candidates) = kc.search_series(&target.title, library.as_deref()).await {
+            if let Ok(mut candidates) = kc.search_series(&target.title, library.as_deref()).await {
+                candidates.retain(|s| library.as_deref() == Some(s.library_id.as_str()));
                 if let Some((matched, ed)) = crate::pipeline::komga::find_matching_komga_series(
                     &candidates,
                     &target.title,
@@ -771,8 +772,20 @@ pub async fn reconcile_series(
                     })
                     .await;
             }
-            Err(e) => {
-                tracing::warn!("Failed to fetch Komga books for series {k_id}: {e}");
+            Err(_) => {
+                // Keep the previous inventory intact. A partial local cache cannot
+                // prove books were removed during a Komga outage.
+                return handle_sync_error(
+                    db,
+                    &series_id,
+                    target,
+                    &edition,
+                    previous,
+                    Vec::new(),
+                    "Komga did not return an inventory. Check the connection and retry.".into(),
+                    current_time,
+                )
+                .await;
             }
         }
     }
@@ -1435,9 +1448,17 @@ pub async fn reconcile_series(
         let reason = if resolved_komga_id.is_none() {
             "Komga mapping unverified: Series is not mapped to a Komga series".to_string()
         } else {
-            "Komga communication failure: Could not verify physical library media in Komga".to_string()
+            "Komga returned no books for the linked series. Check the series and edition in Komga."
+                .to_string()
         };
-        let mut sum = build_review_required(&series_id, target, &edition, owned_volumes, reason, current_time);
+        let mut sum = build_review_required(
+            &series_id,
+            target,
+            &edition,
+            owned_volumes,
+            reason,
+            current_time,
+        );
         sum.komga_series_id = resolved_komga_id.clone();
         sum.mangabaka_id = Some(mb_series_id);
         sum.collection_id = Some(collection_id);
@@ -1944,42 +1965,51 @@ pub fn record_event_full(
     message: &str,
 ) -> Result<()> {
     let (event_id, should_enqueue): (Option<i64>, bool) = if let Some(v) = volume_number {
-        // Volume-level event: unique on (series_id, volume_number, event_type)
-        conn.execute(
-            "INSERT INTO reconciliation_events (
+        // A refresh is not a new release. Preserve the original notification watermark.
+        let changed = conn
+            .execute(
+                "INSERT INTO reconciliation_events (
                 series_id, series_title, mangabaka_id, mangabaka_volume_id, edition,
                 volume_number, event_type, top_candidate_id, candidate_count, message, created_at
             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
             ON CONFLICT(series_id, volume_number, event_type) DO UPDATE SET
                 top_candidate_id = excluded.top_candidate_id,
                 candidate_count = excluded.candidate_count,
-                message = excluded.message,
-                created_at = excluded.created_at",
-            params![
-                series_id,
-                series_title,
-                mangabaka_id,
-                mangabaka_volume_id,
-                edition,
-                volume_number,
-                event_type,
-                top_candidate_id,
-                candidate_count,
-                message,
-                now(),
-            ],
-        )
-        .map_err(|e| AppError::internal(format!("Failed to record volume reconciliation event: {e}")))?;
+                message = excluded.message
+            WHERE reconciliation_events.top_candidate_id IS NOT excluded.top_candidate_id
+               OR reconciliation_events.candidate_count != excluded.candidate_count
+               OR reconciliation_events.message != excluded.message",
+                params![
+                    series_id,
+                    series_title,
+                    mangabaka_id,
+                    mangabaka_volume_id,
+                    edition,
+                    volume_number,
+                    event_type,
+                    top_candidate_id,
+                    candidate_count,
+                    message,
+                    now(),
+                ],
+            )
+            .map_err(|e| {
+                AppError::internal(format!("Failed to record volume reconciliation event: {e}"))
+            })?;
 
-        let id = conn.query_row(
-            "SELECT id FROM reconciliation_events
+        if changed == 0 {
+            return Ok(());
+        }
+        let id = conn
+            .query_row(
+                "SELECT id FROM reconciliation_events
              WHERE series_id = ?1 AND event_type = ?2 AND ABS(volume_number - ?3) < 0.001
              ORDER BY id DESC LIMIT 1",
-            params![series_id, event_type, v],
-            |r| r.get(0),
-        )
-        .optional()
-        .unwrap_or(None);
+                params![series_id, event_type, v],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap_or(None);
 
         (id, true)
     } else {
@@ -2669,6 +2699,7 @@ pub fn list_notification_events(
     conn: &Connection,
     limit: usize,
     active_only: bool,
+    attention_only: bool,
 ) -> Result<Vec<NotificationEventHistoryDto>> {
     let mut sql = "SELECT re.id, re.series_id, re.series_title, re.mangabaka_id, re.edition,
                           re.volume_number, re.event_type, re.message, re.created_at, re.notified_at,
@@ -2677,11 +2708,13 @@ pub fn list_notification_events(
                    FROM reconciliation_events re
                    LEFT JOIN notification_outbox no ON no.event_id = re.id".to_string();
 
-    if active_only {
+    if attention_only {
+        sql.push_str(" WHERE re.resolved_at IS NULL AND re.event_type IN ('ACTION_REQUIRED', 'ACQUISITION_FAILED')");
+    } else if active_only {
         sql.push_str(" WHERE re.resolved_at IS NULL");
     }
 
-    sql.push_str(" ORDER BY re.created_at DESC LIMIT ?1");
+    sql.push_str(" ORDER BY re.created_at DESC, re.id DESC LIMIT ?1");
 
     let mut stmt = conn
         .prepare(&sql)
@@ -4309,6 +4342,46 @@ mod tests {
         // 3. When manga_id is 42
         let owned_match = gather_local_owned_volumes(&conn, Some(42)).unwrap();
         assert_eq!(owned_match, vec![1.0], "Matching manga_id correctly discovers its own volume 1");
+    }
+
+    #[test]
+    fn attention_filter_precedes_limit_and_excludes_resolved_events() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::db::migrate(&mut conn).unwrap();
+        record_event(&conn, "A", None, None, "ACTION_REQUIRED", "Review").unwrap();
+        record_event(&conn, "B", None, Some(1.0), "NEW_VOLUME", "Released").unwrap();
+        let pending = list_notification_events(&conn, 1, true, true).unwrap();
+        assert_eq!(pending[0].event_type, "ACTION_REQUIRED");
+        resolve_notification_event(&conn, pending[0].id).unwrap();
+        assert!(list_notification_events(&conn, 1, true, true)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            list_notification_events(&conn, 1, true, false).unwrap()[0].event_type,
+            "NEW_VOLUME"
+        );
+    }
+
+    #[test]
+    fn repeated_release_checks_preserve_the_event_watermark() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::db::migrate(&mut conn).unwrap();
+        let record = |message: &str| {
+            record_event(&conn, "Fixture", None, Some(3.0), "NEW_VOLUME", message).unwrap();
+        };
+        record("Announced");
+        conn.execute("UPDATE reconciliation_events SET created_at = 100", [])
+            .unwrap();
+        record("Announced");
+        record("Date confirmed");
+        let row: (i64, i64, String) = conn
+            .query_row(
+                "SELECT count(*), created_at, message FROM reconciliation_events",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(row, (1, 100, "Date confirmed".to_string()));
     }
 
     #[test]

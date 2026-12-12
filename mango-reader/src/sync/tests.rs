@@ -3704,7 +3704,8 @@ fn test_m6_8_3_manual_mapping_and_library_integrity() {
     assert!(!report.issues.iter().any(|i| i.manga_id == Some(99901)));
 
     // 4. Test Notification History
-    let events = crate::sync::reconciliation::list_notification_events(&conn, 10, false).unwrap();
+    let events =
+        crate::sync::reconciliation::list_notification_events(&conn, 10, false, false).unwrap();
     assert_eq!(events.len(), 1);
     assert!(!events[0].is_active); // Was marked resolved earlier
     assert_eq!(events[0].event_type, "ACTION_REQUIRED");

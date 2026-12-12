@@ -347,6 +347,7 @@ pub fn router(state: Spaces) -> Router {
         .route("/chapters/{id}/pages/{index}", get(page))
         .route("/chapters/{id}/progress", put(progress))
         .route("/library", get(library))
+        .route("/library/komga", get(komga_inventory))
         .route("/library/bulk", post(bulk))
         .route("/library/receipts", get(get_library_receipts))
         .route("/library/receipts/{id}/verify", post(post_receipt_verify))
@@ -1310,20 +1311,20 @@ async fn post_manga_reconcile(
     Path(id): Path<i64>,
 ) -> Result<Json<crate::sync::reconciliation::ReconciliationSummary>> {
     let title_view = app.titles.get(id).await?;
-    let ownership = app
-        .pipeline
-        .ownership
-        .get_title_ownership(id, &title_view.title)
-        .await;
-
+    let prior = app
+        .db
+        .call(move |conn| crate::sync::reconciliation::get_reconciliation_for_manga(conn, id))
+        .await?;
+    // Reconciliation resolves stored identities before searching by title. Do not
+    // replace a mapped edition with a cached title-only match.
     let target = crate::sync::reconciliation::ReconciliationTarget {
         manga_id: Some(id),
-        komga_series_id: ownership.series_id,
+        komga_series_id: None,
         title: title_view.title,
-        edition: None,
+        edition: prior.map(|row| row.edition),
     };
-
     let summary = app.sync.run_reconciliation(target).await?;
+    app.pipeline.ownership.invalidate(id);
     Ok(Json(summary))
 }
 
@@ -2053,6 +2054,64 @@ async fn unbind_track(Me(app): Me, Path((id, kind)): Path<(i64, i64)>) -> Result
 }
 
 // ---------- library, categories, history ----------
+
+/// Live, read-only inventory. Only return approved manga libraries, never roots or credentials.
+async fn komga_inventory(Me(app): Me) -> Result<Json<Value>> {
+    app.me.admin()?;
+    let (cfg, _, key) = app.pipeline.load_internal_config().await?;
+    if !cfg.komga_enabled || cfg.komga_url.is_none() {
+        return Err(AppError::bad_request(
+            "Connect Komga in Settings to see your books.",
+        ));
+    }
+    let client =
+        crate::pipeline::komga::KomgaClient::new(app.pipeline.http.clone(), cfg.komga_url, key);
+    let available =
+        tokio::time::timeout(std::time::Duration::from_secs(10), client.list_libraries())
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default();
+    let mut libraries = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (language, id) in [
+        ("English", cfg.komga_library_id),
+        ("Chinese", cfg.komga_chinese_library_id),
+    ] {
+        let Some(id) = id.filter(|v| !v.trim().is_empty()) else {
+            continue;
+        };
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        if !available.iter().any(|lib| lib.id == id && !lib.unavailable) {
+            libraries.push(json!({"language": language, "series": null}));
+            continue;
+        }
+        let series = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            client.list_series(Some(&id)),
+        )
+        .await;
+        let rows = match series {
+            Ok(Ok(series)) => Some(
+                series
+                    .into_iter()
+                    .filter(|s| s.library_id == id)
+                    .map(|s| json!({"id": s.id, "title": s.name, "books": s.books_count}))
+                    .collect::<Vec<_>>(),
+            ),
+            _ => None,
+        };
+        libraries.push(json!({"language": language, "series": rows}));
+    }
+    if libraries.is_empty() {
+        return Err(AppError::bad_request(
+            "Choose a manga library in Komga settings.",
+        ));
+    }
+    Ok(Json(json!({"libraries": libraries})))
+}
 
 /// Every library title with its counts, the categories, and where to go on reading.
 async fn library(Me(app): Me) -> Result<Json<LibraryView>> {
@@ -4508,6 +4567,7 @@ async fn get_system_integrity(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct NotificationsHistoryQuery {
+    attention_only: Option<bool>,
     limit: Option<usize>,
     active_only: Option<bool>,
 }
@@ -4521,7 +4581,12 @@ async fn get_notifications_history(
     let events = app
         .db
         .call(move |conn| {
-            crate::sync::reconciliation::list_notification_events(conn, limit, active_only)
+            crate::sync::reconciliation::list_notification_events(
+                conn,
+                limit,
+                active_only,
+                query.attention_only.unwrap_or(false),
+            )
         })
         .await?;
     Ok(Json(events))
