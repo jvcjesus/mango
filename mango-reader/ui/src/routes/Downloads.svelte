@@ -548,7 +548,6 @@
   <div class="page-head">
     <div class="head-left">
       <div class="heading">
-        <h1 class="display">DOWNLOADS</h1>
         <span class="queue-status-text">
           <strong>{activeQueue.length} active</strong>
           {#if totalAttentionCount > 0}
@@ -1315,13 +1314,13 @@
         <div class="operations-links-card">
           <h3 class="display sub-title">STORAGE & RELEASE CONTROLS</h3>
           <div class="links-row">
-            <a class="btn" href="#/settings">
+            <a class="btn" href="#/settings/storage">
               <Icon name="sliders" size={16} />
-              Staging Storage Hygiene & Manifest
+              Staging storage
             </a>
-            <a class="btn" href="#/updates">
+            <a class="btn" href="#/releases">
               <Icon name="bell" size={16} />
-              Availability Watchers & Release Calendar
+              Release calendar
             </a>
           </div>
         </div>

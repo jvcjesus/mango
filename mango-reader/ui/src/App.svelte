@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { get, type Updates } from './lib/api';
+  import Collection from './routes/Collection.svelte';
   import { display } from './lib/display.svelte';
   import Icon, { type IconName } from './lib/Icon.svelte';
   import Notice from './lib/Notice.svelte';
@@ -13,7 +13,7 @@
   import Home from './routes/Home.svelte';
   import SignIn from './routes/SignIn.svelte';
   import Activity from './routes/Activity.svelte';
-  import Downloads from './routes/Downloads.svelte';
+
   import UpdatesScreen from './routes/Updates.svelte';
   import Browse from './routes/Browse.svelte';
   import Extension from './routes/Extension.svelte';
@@ -33,8 +33,8 @@
 
   // 4 Primary destinations (M13.3)
   const NAV: { to: string; label: string; icon: IconName; under: string[] }[] = [
-    { to: '/', label: 'Home', icon: 'grid', under: ['', 'home'] },
-    { to: '/library', label: 'Library', icon: 'book', under: ['library', 'lists', 'releases'] },
+    { to: '/library', label: 'Library', icon: 'book', under: ['', 'home', 'library', 'shelf', 'chapters'] },
+    { to: '/lists', label: 'Lists', icon: 'grid', under: ['lists', 'releases'] },
     { to: '/browse', label: 'Discover', icon: 'globe', under: ['browse', 'source', 'search', 'extensions', 'extension'] },
     { to: '/activity', label: 'Activity', icon: 'refresh', under: ['activity', 'updates', 'downloads', 'history'] },
   ];
@@ -46,18 +46,7 @@
   // There a title is a screen of its own: it brings its own way back, and the menu makes room for its buttons.
   const pushed = $derived(tabbed && (area === 'title' || area === 'manga'));
   // Any other screen that is not one of the menu's gets a way back: an app on a phone's home screen has no other.
-  const deep = $derived(tabbed && !NAV.some((item) => item.to === route.path));
-  // Unread chapters found lately, shown beside Updates. Looked up again on each change of screen.
-  let fresh = $state(0);
-
-  $effect(() => {
-    void area;
-    if (!session.signedIn) return;
-    get<Updates>('/updates?limit=1')
-      .then((updates) => (fresh = updates.fresh))
-      .catch(() => {});
-  });
-
+  const deep = $derived(tabbed && area !== '' && !NAV.some((item) => item.to === route.path));
   // Whether a newer Mango is out: wanted for a mark on the settings button, never waited for.
   $effect(() => {
     if (session.signedIn) loadVersion().catch(() => {});
@@ -71,7 +60,7 @@
 
   /** A press on the tab already open goes back to its top, as in a phone's own apps. */
   function again(event: MouseEvent, to: string) {
-    if (route.path !== to) return;
+    if (route.path !== to || route.query.size > 0) return;
     event.preventDefault();
     scrollTo({ top: 0, behavior: 'smooth' });
   }
@@ -112,10 +101,6 @@
 
 <svelte:window onkeydown={handleGlobalKeydown} />
 
-{#snippet badge()}
-  {#if fresh > 0}<span class="badge"><span class="sr">New chapters: </span>{fresh > 99 ? '99+' : fresh}</span>{/if}
-{/snippet}
-
 {#if !session.known}
   {#if session.error}
     <div class="page"><Notice error={session.error} retry={loadSession} /></div>
@@ -149,7 +134,6 @@
                 <a href="#{item.to}" aria-current={item.under.includes(area) ? 'page' : undefined}>
                   <Icon name={item.icon} size={15} />
                   <span>{item.label}</span>
-                  {#if item.to === '/activity' || item.to === '/updates'}{@render badge()}{/if}
                 </a>
               {/each}
             </nav>
@@ -166,41 +150,12 @@
       </header>
     {/if}
 
-    {#if !pushed && area && area !== 'home'}
+    {#if !pushed && ['title','manga','extension','source','search','settings'].includes(area)}
       <nav class="breadcrumbs-bar" aria-label="Breadcrumbs">
         <div class="breadcrumbs-inner">
-          <a href="#/" class="bc-link"><Icon name="grid" size={13} /> Home</a>
+          <a href="#/" class="bc-link"><Icon name="grid" size={13} /> Library</a>
           <span class="bc-sep" aria-hidden="true">/</span>
-          {#if area === 'library'}
-            <span class="bc-current" aria-current="page">Library</span>
-          {:else if area === 'lists'}
-            <a href="#/library" class="bc-link">Library</a>
-            <span class="bc-sep" aria-hidden="true">/</span>
-            <span class="bc-current" aria-current="page">Lists</span>
-          {:else if area === 'releases'}
-            <a href="#/library" class="bc-link">Library</a>
-            <span class="bc-sep" aria-hidden="true">/</span>
-            <span class="bc-current" aria-current="page">Upcoming Releases</span>
-          {:else if area === 'activity' || area === 'updates'}
-            <a href="#/activity" class="bc-link">Activity</a>
-            {#if route.query.get('tab') && route.query.get('tab') !== 'inbox'}
-              <span class="bc-sep" aria-hidden="true">/</span>
-              <span class="bc-current" aria-current="page">{route.query.get('tab')?.toUpperCase()}</span>
-            {:else}
-              <span class="bc-sep" aria-hidden="true">/</span>
-              <span class="bc-current" aria-current="page">Inbox</span>
-            {/if}
-          {:else if area === 'browse'}
-            <span class="bc-current" aria-current="page">Discover</span>
-          {:else if area === 'downloads'}
-            <a href="#/activity" class="bc-link">Activity</a>
-            <span class="bc-sep" aria-hidden="true">/</span>
-            <span class="bc-current" aria-current="page">Downloads</span>
-          {:else if area === 'history'}
-            <a href="#/activity" class="bc-link">Activity</a>
-            <span class="bc-sep" aria-hidden="true">/</span>
-            <span class="bc-current" aria-current="page">History</span>
-          {:else if area === 'settings'}
+          {#if area === 'settings'}
             {#if parts[1]}
               <a href="#/settings" class="bc-link">Settings</a>
               <span class="bc-sep" aria-hidden="true">/</span>
@@ -209,9 +164,7 @@
               <span class="bc-current" aria-current="page">Settings</span>
             {/if}
           {:else if (area === 'title' || area === 'manga') && parts[1]}
-            <a href="#/library" class="bc-link">Library</a>
-            <span class="bc-sep" aria-hidden="true">/</span>
-            <span class="bc-current" aria-current="page">Series Workspace #{parts[1]}</span>
+            <span class="bc-current" aria-current="page">Series</span>
           {:else if area === 'source' && parts[1]}
             <a href="#/browse" class="bc-link">Discover</a>
             <span class="bc-sep" aria-hidden="true">/</span>
@@ -232,9 +185,11 @@
     {/if}
 
     <main>
-      {#if area === '' || area === 'home'}
+      {#if area === '' || area === 'library'}
+        {#if session.admin}<Collection />{:else}<Library />{/if}
+      {:else if area === 'home'}
         <Home />
-      {:else if area === 'library'}
+      {:else if area === 'shelf'}
         <Library />
       {:else if area === 'lists'}
         <Lists />
@@ -242,12 +197,10 @@
         <Releases />
       {:else if area === 'browse'}
         <Browse />
-      {:else if area === 'activity'}
+      {:else if area === 'activity' || area === 'downloads' || area === 'updates'}
         <Activity />
-      {:else if area === 'updates'}
-        <Activity />
-      {:else if area === 'downloads'}
-        <Downloads />
+      {:else if area === 'chapters'}
+        <UpdatesScreen />
       {:else if area === 'history'}
         <History />
       {:else if area === 'settings'}
@@ -290,7 +243,6 @@
           <a href="#{item.to}" aria-current={item.under.includes(area) ? 'page' : undefined} onclick={(e) => again(e, item.to)}>
             <Icon name={item.icon} size={22} />
             <span class="label">{item.label}</span>
-            {#if item.to === '/activity' || item.to === '/updates'}{@render badge()}{/if}
           </a>
         {/each}
       </nav>
@@ -560,13 +512,4 @@
     white-space: nowrap;
   }
 
-  .tabs .badge {
-    position: absolute;
-    top: 3px;
-    left: calc(50% + 4px);
-    min-width: 20px;
-    height: 20px;
-    padding: 0 5px;
-    font-size: 11px;
-  }
 </style>

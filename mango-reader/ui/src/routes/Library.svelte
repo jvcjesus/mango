@@ -1,4 +1,6 @@
 <script lang="ts">
+  import LibraryNav from '../lib/LibraryNav.svelte';
+  import { session } from '../lib/session.svelte';
   import { get, message, send, type Library, type LibraryItem } from '../lib/api';
   import { confirm } from '../lib/confirm.svelte';
   import Cover from '../lib/Cover.svelte';
@@ -119,13 +121,13 @@
   async function remove() {
     const count = chosen.length;
     const ok = await confirm({
-      title: 'Remove from Library?',
-      message: `Remove ${count} selected ${count === 1 ? 'title' : 'titles'} from your library?`,
+      title: 'Remove from source shelf?',
+      message: `Remove ${count} selected ${count === 1 ? 'title' : 'titles'} from your source shelf? Komga books are unaffected.`,
       confirmText: 'Remove',
       danger: true,
     });
     if (!ok) return;
-    act({ action: 'remove' }, `Removed ${count} ${count === 1 ? 'title' : 'titles'} from library`);
+    act({ action: 'remove' }, `Removed ${count} ${count === 1 ? 'title' : 'titles'} from source shelf`);
   }
 
   /** While picking, a click on a title selects it instead of opening it. */
@@ -140,22 +142,10 @@
 <div class="page">
   <div class="page-head">
     <div class="heading">
-      <h1 class="display">LIBRARY</h1>
-      <nav class="collection-nav" aria-label="Collection View">
-        <a href="#/library" class="btn pill spot" aria-current="page">
-          <Icon name="book" size={16} />
-          <span>Owned in Komga</span>
-          {#if data}<strong>{data.items.length}</strong>{/if}
-        </a>
-        <a href="#/lists" class="btn pill" title="View tracked catalog from AniList and MangaBaka">
-          <Icon name="grid" size={16} />
-          <span>Tracked Lists</span>
-        </a>
-        <a href="#/releases" class="btn pill" title="View upcoming manga releases and calendar">
-          <Icon name="calendar" size={16} />
-          <span>Releases</span>
-        </a>
-      </nav>
+      <h1 class="display">Source shelf</h1>
+      {#if session.admin}<LibraryNav />{/if}
+      <a class="btn pill" href="#/chapters">Chapter updates</a>
+      <a class="btn pill" href="#/history">Reading history</a>
       {#if data}
         <strong>{data.items.length} {data.items.length === 1 ? 'title' : 'titles'} · {data.categories.length} {data.categories.length === 1 ? 'category' : 'categories'}</strong>
       {/if}
@@ -198,7 +188,7 @@
 
     {#if data.items.length === 0}
       <Notice>
-        Nothing in the library yet. Find a title and add it.
+        No saved sources yet. Find a title and add it.
         <a class="btn spot" href="#/browse">Browse</a>
       </Notice>
     {:else}
@@ -207,9 +197,9 @@
           <h2 class="display">{category === null ? 'ALL TITLES' : data.categories.find((c) => c.id === category)?.name}</h2>
           <div class="tools">
             <label class="field find">
-              <span class="sr">Search the library</span>
+              <span class="sr">Search saved sources</span>
               <Icon name="search" size={18} stroke={3} />
-              <input type="search" bind:value={text} placeholder="Search the library" />
+              <input type="search" bind:value={text} placeholder="Search saved sources" />
             </label>
             <!-- On a narrow screen the order and the layout wait behind the filter button, to keep this to one line. -->
             <div class="view" class:open={filters}>

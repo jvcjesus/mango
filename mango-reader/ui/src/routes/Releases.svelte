@@ -1,4 +1,5 @@
 <script lang="ts">
+  import CatalogNav from '../lib/CatalogNav.svelte';
   import { onMount } from 'svelte';
   import {
     getUpcomingReleases,
@@ -251,21 +252,7 @@
           </span>
           <h1>Upcoming Releases</h1>
         </div>
-        <nav class="collection-nav" aria-label="Collection View">
-          <a href="#/library" class="btn pill" title="View physically owned manga in Komga">
-            <Icon name="book" size={16} />
-            <span>Owned in Komga</span>
-          </a>
-          <a href="#/lists" class="btn pill" title="View tracked catalog from AniList and MangaBaka">
-            <Icon name="grid" size={16} />
-            <span>Tracked Lists</span>
-          </a>
-          <a href="#/releases" class="btn pill spot" aria-current="page">
-            <Icon name="calendar" size={16} />
-            <span>Releases</span>
-            {#if data}<strong>{data.totalUpcoming}</strong>{/if}
-          </a>
-        </nav>
+        <CatalogNav />
       </div>
       <p class="subtitle">
         Official publisher schedule, upcoming volumes, and release calendar synchronized with your library.

@@ -849,7 +849,10 @@
   // Deduplicated Notification Events
   let notificationEvents = $state<NotificationEventItem[]>([]);
   let notificationEventsLoading = $state(false);
-  let notificationEventsActiveOnly = $state(true);
+  const eventFilters = ['Needs attention', 'Open events', 'All events'] as const;
+  let eventFilter = $state<typeof eventFilters[number]>('Needs attention');
+  let eventRequest = 0;
+  let eventError = $state('');
   let resolvingEventId = $state<number | null>(null);
 
   let askedNotifications = false;
@@ -876,13 +879,16 @@
   }
 
   async function loadNotificationEvents() {
+    const request = ++eventRequest;
     notificationEventsLoading = true;
+    eventError = '';
     try {
-      notificationEvents = await getNotificationsHistory(50, notificationEventsActiveOnly);
-    } catch (e: any) {
-      toast.error(message(e));
+      const rows = await getNotificationsHistory(50, eventFilter !== 'All events', eventFilter === 'Needs attention');
+      if (request === eventRequest) notificationEvents = rows;
+    } catch (e) {
+      if (request === eventRequest) eventError = message(e);
     } finally {
-      notificationEventsLoading = false;
+      if (request === eventRequest) notificationEventsLoading = false;
     }
   }
 
@@ -1966,10 +1972,9 @@
     try {
       syncSummary = await runSyncDryRun();
       await loadSyncHistory();
-      toast.success('Dry run evaluation completed');
+
     } catch (e) {
       syncError = message(e);
-      toast.error(syncError);
     } finally {
       syncLoading = false;
     }
@@ -1991,7 +1996,6 @@
       toast.success('Reading progress synchronization completed');
     } catch (e) {
       syncError = message(e);
-      toast.error(syncError);
     } finally {
       syncLoading = false;
     }
@@ -4716,31 +4720,17 @@
         <section class="card">
           <div class="card-header-row">
             <div>
-              <h3>Notification Event History & Deduplication</h3>
-              <p class="muted font-small">Recorded high-level system notification events. Active events can be acknowledged or marked resolved.</p>
+              <h3>Event history</h3>
+              <p class="muted font-small">Needs attention shows unresolved requests and failed acquisitions. Open events also includes release news.</p>
             </div>
             <div class="card-actions">
-              <div class="pill-group" role="radiogroup" aria-label="Notification events filter">
-                <button
-                  class="pill"
-                  class:active={notificationEventsActiveOnly}
-                  onclick={() => {
-                    notificationEventsActiveOnly = true;
-                    loadNotificationEvents();
-                  }}
-                >
-                  Active Only
-                </button>
-                <button
-                  class="pill"
-                  class:active={!notificationEventsActiveOnly}
-                  onclick={() => {
-                    notificationEventsActiveOnly = false;
-                    loadNotificationEvents();
-                  }}
-                >
-                  All Events
-                </button>
+              <div class="pill-group" role="group" aria-label="Notification events filter">
+                {#each eventFilters as filter}
+                  <button class="pill" class:active={eventFilter === filter} aria-pressed={eventFilter === filter}
+                    onclick={() => { eventFilter = filter; void loadNotificationEvents(); }}>
+                    {filter}
+                  </button>
+                {/each}
               </div>
               <button class="btn small" onclick={loadNotificationEvents} disabled={notificationEventsLoading}>
                 <Icon name="refresh" size={16} />
@@ -4749,9 +4739,13 @@
             </div>
           </div>
 
-          {#if notificationEvents.length === 0}
+          {#if notificationEventsLoading}
+            <p role="status">Loading events…</p>
+          {:else if eventError}
+            <p role="alert">{eventError}</p>
+          {:else if notificationEvents.length === 0}
             <div class="empty-state">
-              {notificationEventsActiveOnly ? 'No active notification events requiring attention.' : 'No notification events recorded.'}
+              {eventFilter === 'Needs attention' ? 'Nothing needs attention.' : 'No events in this view.'}
             </div>
           {:else}
             <div class="events-audit-list">
@@ -5018,10 +5012,10 @@
         {/each}
         <section class="card">
           <div class="card-header-row">
-            <h3>Komga Reading Progress Synchronization</h3>
+            <h3>Komga reading progress</h3>
             <div class="sync-actions">
               <button class="btn" onclick={triggerDryRun} disabled={syncRunning || syncLoading}>
-                <Icon name="eye" size={16} /> {syncLoading ? 'Running…' : 'Run Dry Run'}
+                <Icon name="eye" size={16} /> {syncLoading ? 'Running…' : 'Preview sync'}
               </button>
               {#if session.admin}
                 <button class="btn spot" onclick={triggerLiveSync} disabled={syncRunning || syncLoading}>

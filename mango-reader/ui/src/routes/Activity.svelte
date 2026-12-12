@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { session } from '../lib/session.svelte';
+  import { untrack } from 'svelte';
   import {
     get,
     getWatchersDashboard,
@@ -38,17 +39,13 @@
   // Active tab state: synchronizes with ?tab= query parameter
   type ActivityTab = 'inbox' | 'downloads' | 'monitoring' | 'history';
 
-  let activeTab = $state<ActivityTab>('inbox');
-
-  $effect(() => {
-    const qTab = route.query.get('tab');
-    if (qTab === 'downloads' || qTab === 'monitoring' || qTab === 'history' || qTab === 'inbox') {
-      activeTab = qTab;
-    }
+  const activeTab = $derived.by<ActivityTab>(() => {
+    const tab = route.query.get('tab');
+    if (route.path === '/downloads') return 'downloads';
+    return tab === 'downloads' || tab === 'monitoring' || tab === 'history' ? tab : 'inbox';
   });
 
   function setTab(tab: ActivityTab) {
-    activeTab = tab;
     go(`/activity?tab=${tab}`);
   }
 
@@ -90,7 +87,6 @@
     } catch (e) {
       if (request !== reviewRequest) return;
       reviewError = message(e);
-      toast.error(reviewError);
     } finally {
       if (request === reviewRequest) reviewLoading = false;
     }
@@ -147,10 +143,7 @@
     return groupReviewQueueBySeries(uniqueReviewItems, ownedVolumesMap, totalsMap);
   });
 
-  const totalPendingProposals = $derived.by(() => {
-    return uniqueReviewItems.filter((i) => i.status === 'pending').length;
-  });
-
+  const approvalLabel = $derived(automationOverview?.operatingMode === 'simulation' ? 'Simulate' : 'Approve');
   const allSafeProposals = $derived.by<ReviewQueueItem[]>(() => {
     const list: ReviewQueueItem[] = [];
     for (const g of groupedSeriesInbox) {
@@ -273,7 +266,6 @@
       watchersData = await getWatchersDashboard();
     } catch (e) {
       watchersError = message(e);
-      toast.error(watchersError);
     } finally {
       watchersLoading = false;
     }
@@ -402,17 +394,21 @@
       activityEntries = await getMonitoringActivity(100);
     } catch (e) {
       activityError = message(e);
-      toast.error(activityError);
     } finally {
       activityLoading = false;
     }
   }
 
-  onMount(() => {
-    loadOverview();
-    loadReviewQueue();
-    loadWatchers();
-    loadActivityHistory();
+  $effect(() => {
+    const tab = activeTab;
+    untrack(() => {
+      if (tab === 'inbox') {
+        void loadOverview();
+        void loadReviewQueue();
+        void loadWatchers(); // Ownership and totals inform review grouping.
+      } else if (tab === 'monitoring') void loadWatchers();
+      else if (tab === 'history') void loadActivityHistory();
+    });
   });
 </script>
 
@@ -421,21 +417,18 @@
   <header class="activity-header">
     <div class="activity-title-row">
       <div class="activity-title-col">
-        <h1 class="display title-main">ACTIVITY &amp; ACQUISITIONS</h1>
-        <p class="title-sub">
-          Centralized acquisition inbox, in-flight transfers, release monitoring, and audit log.
-        </p>
+        <h1 class="display title-main">Activity</h1>
+        {#if activeTab === 'inbox'}
+          <p class="title-sub">{automationOverview?.operatingMode === 'simulation' ? 'Simulation is on. Approvals won’t start downloads.' : 'Review proposed downloads before approving them.'}</p>
+        {/if}
       </div>
 
       <!-- Quick Action Controls -->
       <div class="header-actions">
+        {#if session.admin}<a class="btn pill" href="#/settings/notifications">Notifications</a>{/if}
         {#if activeTab === 'inbox'}
           <button class="btn pill" onclick={loadReviewQueue} disabled={reviewLoading}>
             <Icon name="refresh" size={14} /> Refresh Inbox
-          </button>
-        {:else if activeTab === 'monitoring'}
-          <button class="btn pill" onclick={handleCheckAllWatchers} disabled={bulkBusy}>
-            <Icon name="refresh" size={14} /> Check All Watchers
           </button>
         {:else if activeTab === 'history'}
           <button class="btn pill" onclick={loadActivityHistory} disabled={activityLoading}>
@@ -446,7 +439,8 @@
     </div>
 
     <!-- Automation Overview Grid (M14) -->
-    {#if automationOverview}
+     {#if activeTab === 'inbox' && automationOverview}
+      <details><summary>Automation details</summary>
       <div class="automation-overview-grid" data-testid="automation-overview">
         <div class="ov-card" class:active={automationOverview.autoAcquireEnabled}>
           <div class="ov-label">AUTOMATION ENGINE</div>
@@ -494,6 +488,7 @@
           </div>
         </div>
       </div>
+      </details>
     {/if}
 
     <!-- Primary Subnavigation Tabs (M13.2 / M15) -->
@@ -506,9 +501,9 @@
         onclick={() => setTab('inbox')}
       >
         <Icon name="bookmark" size={16} />
-        <span>Needs Attention</span>
-        {#if totalPendingProposals > 0}
-          <span class="tab-badge">{totalPendingProposals}</span>
+        <span>Reviews</span>
+        {#if activeTab === 'inbox' && !watchersLoading && !watchersError && allSafeProposals.length > 0}
+          <span class="tab-badge">{allSafeProposals.length} ready</span>
         {/if}
       </button>
 
@@ -520,10 +515,7 @@
         onclick={() => setTab('downloads')}
       >
         <Icon name="download" size={16} />
-        <span>In Progress</span>
-        {#if automationOverview && automationOverview.activeAcquisitionsCount > 0}
-          <span class="tab-badge spot">{automationOverview.activeAcquisitionsCount}</span>
-        {/if}
+        <span>Downloads</span>
       </button>
 
       <button
@@ -534,7 +526,7 @@
         onclick={() => setTab('history')}
       >
         <Icon name="book" size={16} />
-        <span>Completed &amp; History</span>
+        <span>Log</span>
       </button>
 
       <button
@@ -545,7 +537,7 @@
         onclick={() => setTab('monitoring')}
       >
         <Icon name="refresh" size={16} />
-        <span>Release Watchers</span>
+        <span>Watchers</span>
       </button>
     </div>
   </header>
@@ -578,7 +570,7 @@
               disabled={reviewActionBusy}
               title="Approve all next missing volumes ready for acquisition"
             >
-              <Icon name="check" size={14} /> Approve All Ready ({allSafeProposals.length})
+              <Icon name="check" size={14} /> {approvalLabel} all ready ({allSafeProposals.length})
             </button>
             <button
               class="btn sm subtle"
@@ -597,7 +589,7 @@
                 onclick={() => handleBatchApprove(Array.from(selectedReviewIds))}
                 disabled={reviewActionBusy}
               >
-                <Icon name="check" size={14} /> Approve Selected
+                <Icon name="check" size={14} /> {approvalLabel} selected
               </button>
               <button class="btn subtle sm" onclick={() => selectedReviewIds = new Set()}>
                 Clear
@@ -627,15 +619,17 @@
         {#if groupedSeriesInbox.length === 0}
           <div class="panel empty-inbox-panel">
             <Icon name="check" size={28} />
-            <h3 class="display">NO PROPOSALS IN INBOX</h3>
+            <h3 class="display">No proposals</h3>
             <p class="muted">
               {reviewStatusFilter === 'pending'
-                ? 'All release candidates have been reviewed or acquired.'
+                ? 'No downloads are waiting for review.'
                 : `No proposals match status "${reviewStatusFilter}".`}
             </p>
           </div>
         {:else}
-          <!-- SERIES-GROUPED INBOX LIST (M13.2) -->
+          {#if reviewStatusFilter === 'pending' && !watchersLoading && !allSafeProposals.length}
+            <p class="muted">No proposals are ready for approval. Check ownership and earlier volumes in <a href="#/library">Library</a>.</p>
+          {/if}
           <div class="series-groups-list">
             {#each groupedSeriesInbox as group (group.seriesId)}
               {@const isExpanded = expandedSeriesGroups[group.seriesId] ?? (group.primaryProposals.length === 0)}
@@ -734,7 +728,7 @@
                         disabled={reviewActionBusy || !group.primaryProposals[0].isSafeToApprove}
                         title={`Approve Volume ${group.primaryProposals[0].volumeNumber}`}
                       >
-                        <Icon name="check" size={14} /> Approve Next (Vol {group.primaryProposals[0].volumeNumber})
+                        <Icon name="check" size={14} /> {approvalLabel} next (Vol {group.primaryProposals[0].volumeNumber})
                       </button>
                     {/if}
                   </div>
@@ -807,7 +801,7 @@
                                 disabled={reviewActionBusy || !prop.isSafeToApprove}
                                 title={prop.isSafeToApprove ? 'Approve candidate for acquisition' : 'Check ownership and earlier missing volumes before approval'}
                               >
-                                <Icon name="check" size={13} /> Approve
+                                <Icon name="check" size={13} /> {approvalLabel}
                               </button>
                               <button
                                 class="btn sm subtle"
@@ -1187,7 +1181,7 @@
               <tbody>
                 {#each activityEntries as entry (entry.id)}
                   <tr>
-                    <td><span class="muted">{ago(entry.createdAt * 1000)}</span></td>
+                    <td><span class="muted">{ago(entry.createdAt)}</span></td>
                     <td><strong>{entry.seriesTitle}</strong></td>
                     <td>Vol {entry.volumeNumber}</td>
                     <td><span class="tag">{entry.action}</span></td>

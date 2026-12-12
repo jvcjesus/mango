@@ -1451,7 +1451,7 @@
           {:else}
             <Icon name="bookmark" fill={title.inLibrary} />
           {/if}
-          {title.inLibrary ? 'In library' : 'Add to library'}
+          {title.inLibrary ? 'On source shelf' : 'Save to source shelf'}
         </button>
         <button
           class="btn lift"

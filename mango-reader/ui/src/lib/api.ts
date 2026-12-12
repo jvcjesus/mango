@@ -2788,8 +2788,8 @@ export const getLibraryIntegrity = (params?: { severity?: string; category?: str
 };
 export const getSystemIntegrity = getLibraryIntegrity;
 
-export const getNotificationsHistory = (limit = 50, activeOnly = false) =>
-  get<NotificationEventHistoryDto[]>(`/notifications/history?limit=${limit}&activeOnly=${activeOnly}`);
+export const getNotificationsHistory = (limit = 50, activeOnly = false, attentionOnly = false) =>
+  get<NotificationEventHistoryDto[]>(`/notifications/history?limit=${limit}&activeOnly=${activeOnly}&attentionOnly=${attentionOnly}`);
 
 export const resolveNotificationEvent = (eventId: number) =>
   send<boolean>('POST', `/notifications/events/${eventId}/resolve`);

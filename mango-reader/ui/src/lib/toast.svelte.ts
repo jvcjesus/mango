@@ -37,6 +37,11 @@ class ToastStore {
   ): string {
     const id = Math.random().toString(36).slice(2, 9);
     const kind = options.kind ?? 'info';
+    // Preserve individual actions, but a single visible notice is enough for repeated events.
+    if (!options.action) {
+      const existing = this.toasts.find((t) => !t.action && t.kind === kind && t.text === text);
+      if (existing) return existing.id;
+    }
     const duration = options.duration ?? (kind === 'error' ? 6000 : 4000);
     const item: Toast = {
       id,

@@ -1,4 +1,7 @@
 <script lang="ts">
+  import TrackerProgress from '../lib/TrackerProgress.svelte';
+  import { session } from '../lib/session.svelte';
+  import CatalogNav from '../lib/CatalogNav.svelte';
   import AcquisitionDialog from "../lib/AcquisitionDialog.svelte";
   import AddMangaDialog from "../lib/AddMangaDialog.svelte";
   import {
@@ -389,21 +392,7 @@
     <div class="title-row">
       <div class="title-wrap">
         <h1 class="display title">Lists</h1>
-        <nav class="collection-nav" aria-label="Collection View">
-          <a href="#/library" class="btn pill" title="View physically owned manga in Komga">
-            <Icon name="book" size={16} />
-            <span>Owned in Komga</span>
-          </a>
-          <a href="#/lists" class="btn pill spot" aria-current="page">
-            <Icon name="grid" size={16} />
-            <span>Tracked Lists</span>
-            {#if data?.summary}<strong>{data.summary.total}</strong>{/if}
-          </a>
-          <a href="#/releases" class="btn pill" title="View upcoming manga releases and calendar">
-            <Icon name="calendar" size={16} />
-            <span>Releases</span>
-          </a>
-        </nav>
+        <CatalogNav />
       </div>
 
       <div class="actions">
@@ -428,10 +417,10 @@
           class="btn refresh-btn"
           onclick={handleRefresh}
           disabled={refreshing}
-          aria-label="Refresh Lists from AniList and MangaBaka"
+          aria-label="Import lists from AniList and MangaBaka"
         >
           <Icon name={refreshing ? 'spinner' : 'refresh'} size={18} />
-          <span>{refreshing ? 'Refreshing...' : 'Refresh Lists'}</span>
+          <span>{refreshing ? 'Refreshing...' : 'Import lists'}</span>
         </button>
       </div>
     </div>
@@ -453,6 +442,8 @@
         {/each}
       </section>
     {/if}
+
+    {#if session.admin}<TrackerProgress />{/if}
 
     <!-- Provider Refresh Notices if stale/error -->
     {#if data?.refreshStatuses}
@@ -618,11 +609,11 @@
       <div class="empty-icon"><Icon name="bookmark" size={48} /></div>
       <h2 class="display">No tracked titles found</h2>
       <p class="empty-msg">
-        Your tracked catalog is empty. Click "Refresh Lists" to import your manga lists from AniList and MangaBaka.
+        Your tracked catalog is empty. Click "Import lists" to import your manga lists from AniList and MangaBaka.
       </p>
       <button class="btn primary" onclick={handleRefresh} disabled={refreshing}>
         <Icon name={refreshing ? 'spinner' : 'refresh'} size={18} />
-        <span>Refresh Lists</span>
+        <span>Import lists</span>
       </button>
     </div>
   {:else if displayItems.length === 0}
@@ -1003,7 +994,7 @@
                   }}
                 >
                   <Icon name="download" size={16} />
-                  Add to Library
+                  Plan downloads
                 </button>
               {/if}
             </div>
@@ -1161,6 +1152,13 @@
     flex-direction: column;
     gap: 16px;
     margin-bottom: 24px;
+  }
+
+  .title-row, .title-wrap, .title-row .actions {
+    display: flex;
+    flex-wrap: wrap;
+    min-width: 0;
+    gap: .5rem;
   }
 
   .title-row {
