@@ -566,6 +566,10 @@ pub async fn reconcile_series(
         .call(move |conn| gather_local_owned_volumes(conn, m_id_opt))
         .await?;
 
+    let library = db.call(|conn| {
+        Ok(crate::settings::get::<String>(conn, "pipeline.komga_library_id")
+            .filter(|id| !id.trim().is_empty()))
+    }).await?;
     let mut detected_edition: Option<String> = None;
     let resolved_komga_id = if let Some(ref k_id) = target.komga_series_id {
         Some(k_id.clone())
@@ -605,7 +609,7 @@ pub async fn reconcile_series(
             existing_komga_id
         } else if let Some(kc) = komga_client {
             // Search Komga series by title if komga_series_id was not explicitly supplied
-            if let Ok(candidates) = kc.search_series(&target.title, None).await {
+            if let Ok(candidates) = kc.search_series(&target.title, library.as_deref()).await {
                 if let Some((matched, ed)) = crate::pipeline::komga::find_matching_komga_series(
                     &candidates,
                     &target.title,
@@ -613,18 +617,6 @@ pub async fn reconcile_series(
                 ) {
                     detected_edition = ed;
                     let k_id = matched.id.clone();
-                    if let Some(m_id) = m_id_opt {
-                        let k_id_c = k_id.clone();
-                        let _ = db
-                            .call(move |conn| {
-                                conn.execute(
-                                    "UPDATE tracked_catalog SET komga_series_id = ?1 WHERE manga_id = ?2 AND komga_series_id IS NULL",
-                                    rusqlite::params![k_id_c, m_id],
-                                )?;
-                                Ok(())
-                            })
-                            .await;
-                    }
                     Some(k_id)
                 } else {
                     None
@@ -648,66 +640,53 @@ pub async fn reconcile_series(
 
     if let (Some(kc), Some(ref k_id)) = (komga_client, &resolved_komga_id.clone()) {
         let mut books_res = kc.get_books_in_series(k_id).await;
-        let is_empty_or_err = match &books_res {
-            Ok(books) => books.is_empty(),
-            Err(_) => true,
-        };
-
-        if is_empty_or_err {
-            tracing::warn!("Komga books for series {k_id} empty or errored. Attempting title search fallback for '{}'...", target.title);
-            // Stale or invalid komga_series_id: search by title
-            if let Ok(candidates) = kc.search_series(&target.title, None).await {
-                if let Some((matched, ed)) = crate::pipeline::komga::find_matching_komga_series(
-                    &candidates,
-                    &target.title,
-                    target.edition.as_deref(),
-                ) {
-                    if matched.id != *k_id {
-                        if let Some(ref det_ed) = ed {
-                            if edition == "standard" || edition.is_empty() {
-                                edition = det_ed.clone();
+        // A transport failure is not evidence that a durable identity changed.
+        if matches!(&books_res, Ok(books) if books.is_empty()) {
+            tracing::warn!("Empty Komga inventory for {k_id}; checking for a compatible replacement");
+            if let Some(lib) = library.as_deref() {
+                if let Ok(candidates) = kc.search_series(&target.title, Some(lib)).await {
+                    if let Some((matched, ed)) = crate::pipeline::komga::find_matching_komga_series(
+                        &candidates, &target.title, target.edition.as_deref(),
+                    ) {
+                        if matched.id != *k_id && matched.library_id == lib {
+                            if let Ok(replacement) = kc.get_books_in_series(&matched.id).await {
+                                if !replacement.is_empty() && replacement.iter().all(|book|
+                                    book.series_id == matched.id && book.library_id.as_deref() == Some(lib))
+                                {
+                                    if let Some(ed) = ed {
+                                        edition = ed;
+                                    }
+                                    resolved_komga_id = Some(matched.id.clone());
+                                    books_res = Ok(replacement);
+                                }
                             }
                         }
-                        let new_k_id = matched.id.clone();
-                        tracing::info!("Healed stale Komga series ID from {} to {} for '{}'", k_id, new_k_id, target.title);
-
-                        // Update database with healed series ID
-                        let new_k_id_db = new_k_id.clone();
-                        let s_id_db = series_id.clone();
-                        let target_title_db = target.title.clone();
-                        let old_k_id_db = k_id.clone();
-                        let _ = db.call(move |conn| {
-                            if let Some(m_id) = m_id_opt {
-                                let _ = conn.execute(
-                                    "UPDATE tracked_catalog SET komga_series_id = ?1 WHERE manga_id = ?2",
-                                    rusqlite::params![new_k_id_db, m_id],
-                                );
-                            }
-                            let _ = conn.execute(
-                                "UPDATE tracked_catalog SET komga_series_id = ?1 WHERE title = ?2 COLLATE NOCASE",
-                                rusqlite::params![new_k_id_db, target_title_db],
-                            );
-                            let _ = conn.execute(
-                                "UPDATE series_reconciliations SET komga_series_id = ?1 WHERE series_id = ?2",
-                                rusqlite::params![new_k_id_db, s_id_db],
-                            );
-                            let _ = conn.execute(
-                                "UPDATE tracker_mappings SET komga_series_id = ?1 WHERE komga_series_id = ?2",
-                                rusqlite::params![new_k_id_db, old_k_id_db],
-                            );
-                            Ok(())
-                        }).await;
-
-                        let fetched = kc.get_books_in_series(&new_k_id).await;
-                        resolved_komga_id = Some(new_k_id);
-                        books_res = fetched;
                     }
                 }
             }
         }
 
         match books_res {
+            Ok(books) if books.is_empty() => {
+                tracing::warn!("No verified replacement inventory for {k_id}");
+            }
             Ok(books) => {
+                let verified_id = resolved_komga_id.clone().unwrap_or_else(|| k_id.clone());
+                if books.iter().any(|b| b.series_id != verified_id) {
+                    return Err(crate::error::AppError::bad_request("Conflicting Komga series inventory"));
+                }
+                if let Some(mid) = m_id_opt {
+                    let old = k_id.clone();
+                    let new_id = verified_id.clone();
+                    db.call(move |conn| {
+                        conn.execute(
+                            "UPDATE tracked_catalog SET komga_series_id = ?1 WHERE manga_id = ?2
+                             AND (komga_series_id IS NULL OR (komga_series_id = ?3 AND ?3 != ?1))",
+                            rusqlite::params![new_id, mid, old],
+                        )?;
+                        Ok(())
+                    }).await?;
+                }
                 komga_fetch_succeeded = true;
                 for b in &books {
                     let vol_num = if b.number > 0.0 {
@@ -723,58 +702,15 @@ pub async fn reconcile_series(
                 }
                 owned_volumes.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
 
-                // Synchronize unverified publication receipts and downloads awaiting Komga verification
+                // Never infer receipt identity from a matching title and volume alone.
+                if let Some(mid) = m_id_opt {
+                    verify_pending_receipts(db, kc, mid, &verified_id, &target.title).await?;
+                }
                 let m_id_for_sync = m_id_opt;
                 let books_clone = books.clone();
                 let title_for_sync = target.title.clone();
                 let _ = db
                     .call(move |conn| {
-                        for b in &books_clone {
-                            let b_vol = if b.number > 0.0 {
-                                Some(b.number)
-                            } else {
-                                crate::release::parse_volume(&b.name)
-                            };
-
-                            if let Some(v) = b_vol {
-                                // Find unverified receipts matching this series and volume
-                                let mut stmt = conn.prepare(
-                                    "SELECT id, chapter_id, canonical_path FROM publication_receipts
-                                     WHERE (manga_id = ?1 OR series_title = ?2)
-                                       AND ABS(volume_number - ?3) < 0.001
-                                       AND verified_ownership = 0",
-                                )?;
-                                let matching_receipts = stmt
-                                    .query_map(
-                                        rusqlite::params![m_id_for_sync, title_for_sync, v],
-                                        |r| {
-                                            Ok((
-                                                r.get::<_, String>(0)?,
-                                                r.get::<_, i64>(1)?,
-                                                r.get::<_, String>(2)?,
-                                            ))
-                                        },
-                                    )?
-                                    .filter_map(std::result::Result::ok)
-                                    .collect::<Vec<_>>();
-
-                                for (_rcpt_id, ch_id, can_path) in matching_receipts {
-                                    let _ = crate::pipeline::receipts::update_receipt_verification(
-                                        conn,
-                                        &can_path,
-                                        true,
-                                        Some(&b.id),
-                                        Some(&b.name),
-                                        "verified",
-                                        Some("Reconciled with Komga inventory"),
-                                    );
-                                    let _ = crate::acquisition::service::complete_queued_publication(
-                                        conn, ch_id,
-                                    );
-                                }
-                            }
-                        }
-
                         // Check for deleted/removed media: receipts marked verified whose file no longer exists and is not in Komga
                         let mut check_stmt = conn.prepare(
                             "SELECT id, canonical_path, volume_number FROM publication_receipts
@@ -843,7 +779,7 @@ pub async fn reconcile_series(
     owned_volumes.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
 
     // 2. Resolve MangaBaka Identity
-    let effective_komga_id: Option<String> = target.komga_series_id.clone().or_else(|| resolved_komga_id.clone());
+    let effective_komga_id: Option<String> = resolved_komga_id.clone().or_else(|| target.komga_series_id.clone());
     let mut resolved_mb_id: Option<i64> = None;
     let mut explicit_mb_id: Option<i64> = None;
 
@@ -4656,3 +4592,70 @@ mod tests {
     }
 }
 
+
+async fn verify_pending_receipts(
+    db: &Db,
+    client: &KomgaClient,
+    mid: i64,
+    series: &str,
+    title: &str,
+) -> Result<()> {
+    let pending = db.call(move |conn| {
+        let mut stmt = conn.prepare(
+            "SELECT id, chapter_id, canonical_path, komga_library_id, volume_number, file_sha256
+             FROM publication_receipts WHERE manga_id = ?1 AND verified_ownership = 0
+             AND is_volume = 1 AND komga_library_id IS NOT NULL AND volume_number IS NOT NULL",
+        )?;
+        let mut pending = Vec::new();
+        for row in stmt.query_map([mid], |r| Ok((
+            r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?, r.get::<_, f64>(4)?, r.get::<_, String>(5)?,
+        )))? {
+            let (id, chapter, path, library, number, hash) = row?;
+            for (key, root) in [
+                ("pipeline.komga_library_id", "pipeline.library_dir"),
+                ("pipeline.komga_chinese_library_id", "pipeline.chinese_library_dir"),
+            ] {
+                if crate::settings::get::<String>(conn, key).as_ref() == Some(&library) {
+                    if let Some(root) = crate::settings::get::<String>(conn, root).filter(|v| !v.is_empty()) {
+                        pending.push((id, chapter, path, library, number, hash, root));
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(pending)
+    }).await?;
+    for (id, chapter, path, library, number, hash, root) in pending {
+        let canonical = std::path::Path::new(&path);
+        if !canonical.is_file() {
+            continue;
+        }
+        let book = match client.resolve_published_book(
+            title, &library, canonical, std::path::Path::new(&root), Some(series), true, number,
+        ).await {
+            Ok(Some(book)) if book.url.is_some() && book.library_id.as_ref() == Some(&library)
+                && !book.id.is_empty() => book,
+            _ => continue,
+        };
+        db.call(move |conn| {
+            let tx = conn.transaction()?;
+            let current: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM publication_receipts WHERE id=?1 AND chapter_id=?2
+                 AND canonical_path=?3 AND file_sha256=?4 AND komga_library_id=?5
+                 AND manga_id=?6 AND volume_number=?7 AND verified_ownership=0)",
+                rusqlite::params![id, chapter, path, hash, library, mid, number], |r| r.get(0),
+            )?;
+            if current {
+                crate::pipeline::receipts::update_receipt_verification(
+                    &tx, &path, true, Some(&book.id), Some(&book.name), "verified",
+                    Some("Exact canonical path and Komga identity verified"),
+                )?;
+                crate::acquisition::service::complete_queued_publication(&tx, chapter)?;
+            }
+            tx.commit()?;
+            Ok(())
+        }).await?;
+    }
+    Ok(())
+}

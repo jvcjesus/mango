@@ -894,9 +894,7 @@ pub fn find_matching_komga_series<'a>(
         if matching.len() == 1 {
             return Some((matching[0].0, matching[0].1.clone()));
         }
-        if matching.len() > 1 {
-            return None; // Ambiguous exact edition matches
-        }
+        return None; // An explicit edition must match uniquely.
     }
 
     // 2. If standard or no edition requested:
@@ -925,16 +923,6 @@ pub fn find_matching_komga_series<'a>(
         return Some((*s, ed.clone()));
     }
 
-    // 4. If multiple edition matches and a specific one was requested:
-    if let Some(ref req_ed) = requested_ed {
-        let matching: Vec<_> = edition_matches
-            .iter()
-            .filter(|(_, ed)| ed.as_deref() == Some(req_ed.as_str()))
-            .collect();
-        if matching.len() == 1 {
-            return Some((matching[0].0, matching[0].1.clone()));
-        }
-    }
 
     None
 }
@@ -942,6 +930,40 @@ pub fn find_matching_komga_series<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn publication_requires_matching_path_even_when_number_and_series_match() {
+        use axum::{routing::get, Json, Router};
+        use serde_json::json;
+
+        let root = std::env::temp_dir().join(format!("mango-path-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        for name in ["Title v03.cbz", "Other v03.cbz"] {
+            std::fs::write(root.join(name), b"fixture").unwrap();
+        }
+        let app = Router::new()
+            .route("/api/v1/libraries", get(|| async {
+                Json(json!([{"id":"en","name":"English","root":"/books"}]))
+            }))
+            .route("/api/v1/series", get(|| async {
+                Json(json!({"content":[{"id":"s","libraryId":"en","name":"Title"}],"last":true}))
+            }))
+            .route("/api/v1/series/s/books", get(|| async {
+                Json(json!({"content":[{"id":"b","libraryId":"en","seriesId":"s",
+                    "name":"Title v03.cbz","number":3,"url":"/books/Title v03.cbz"}],"last":true}))
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = KomgaClient::new(Client::new(), Some(format!("http://{addr}")), None);
+        for (name, expected) in [("Other v03.cbz", false), ("Title v03.cbz", true)] {
+            let book = client.resolve_published_book(
+                "Title", "en", &root.join(name), &root, Some("s"), true, 3.0,
+            ).await.unwrap();
+            assert_eq!(book.is_some(), expected);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[tokio::test]
     async fn maintenance_queries_follow_all_komga_pages() {
@@ -1419,6 +1441,8 @@ mod tests {
         let (series, ed) = blame_match.unwrap();
         assert_eq!(series.id, "k-blame");
         assert_eq!(ed.as_deref(), Some("master"));
+
+        assert!(find_matching_komga_series(&candidates, "Berserk", Some("master")).is_none());
 
         // 2. Berserk standard matches standard
         let berserk_std = find_matching_komga_series(&candidates, "Berserk", None);

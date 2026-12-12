@@ -347,6 +347,7 @@ mod tests {
             books_json.push(json!({
                 "id": format!("book_{i}"),
                 "seriesId": "0S291CGSP41WW",
+                "libraryId": "lib1",
                 "name": format!("Blood on the Tracks v{:02}", i),
                 "number": i as f64,
                 "metadata": { "number": format!("{i}") }
@@ -429,6 +430,7 @@ mod tests {
 
         // Seed with stale Komga ID 0S23QDYV4J6X3
         db.call(|conn| {
+            crate::settings::set(conn, "pipeline.komga_library_id", &json!("lib1"))?;
             seed_manga(conn, 702, "Blood on the Tracks", true);
             conn.execute("UPDATE manga SET mangabaka_id = 25283 WHERE id = 702", []).unwrap();
             seed_tracked_catalog(conn, 702, "Blood on the Tracks", Some("0S23QDYV4J6X3"), "[\"lists\"]");
