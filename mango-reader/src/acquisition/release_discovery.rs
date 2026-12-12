@@ -314,19 +314,13 @@ fn upsert_target_record(
     if let Some((id, old_date, old_status, _old_attempts, _old_next)) = existing {
         // Date changed handling:
         if old_date != release_date {
-            let new_status = if initial_status == "already_owned" {
-                "already_owned"
-            } else if release_date > conn.query_row("SELECT date('now','localtime')", [], |r| r.get::<_, String>(0)).unwrap_or_default().as_str() {
-                "scheduled"
-            } else {
-                "releases_today"
-            };
-
+            // The caller classified this release using the schedule date,
+            // ownership and mapping confidence. Preserve all three decisions.
             conn.execute(
                 "UPDATE release_discovery_targets
                  SET release_date = ?1, status = ?2, next_attempt_at = 0, updated_at = ?3
                  WHERE id = ?4",
-                params![release_date, new_status, current_time, id],
+                params![release_date, initial_status, current_time, id],
             )?;
         } else if old_status == "scheduled" && initial_status == "releases_today" {
             // Reached release day!

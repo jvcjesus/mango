@@ -472,7 +472,7 @@ async fn test_post_update_schedule_synchronization_and_retry_unmatched() {
     ).unwrap();
     ot_conn.execute(
         "INSERT INTO volumes (id, gcd_series_id, volume_number, release_date, release_date_precision, status)
-         VALUES ('fr_v14', 888, 14, '2026-12-01', 'day', 'future')",
+         VALUES ('fr_v14', 888, 14, date('now', '+30 days'), 'day', 'future')",
         [],
     ).unwrap();
     drop(ot_conn);
