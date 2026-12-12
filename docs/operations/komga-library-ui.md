@@ -13,3 +13,11 @@ Saved reconciliation results are joined by exact Komga series ID. The missing vo
 5. Notifications opens delivery settings. Event history defaults to unresolved action requests and failed acquisitions. Open events includes informational releases. All events includes resolved entries. Filtering does not acknowledge events or change outbound delivery preferences.
 
 The previous dashboard remains at `#/home`. Existing `#/downloads` and `#/updates` links open the corresponding Activity views. Source chapter updates are at `#/chapters`.
+
+## Organizing metadata
+
+Use the Library metadata filter to see missing series summaries, publishers, language codes, creators or genres. The counts follow the current search, genre, library and missing-volume filters. Sort by most metadata gaps to prioritize review. Expand Metadata to inspect the indexed description and related fields. A missing value in the index is a review signal. It does not prove that a file needs rewriting.
+
+The inventory projection uses Komga's display title with the folder name as fallback. Reconciliation identity stays tied to the series ID. The projection excludes deleted series, uses book-level credits, and combines book and series tags through the existing shared genre and tag policy. Book synopsis availability is recorded separately. Volume descriptions never fill missing series summaries. Language comes from metadata even when a library has a language label.
+
+This view makes no per-book requests or tracker writes. It does not change ComicInfo, metadata locks or the canonical library. Use an explicit maintenance preview before considering any file changes. Keep Chinese-library normalization separate until its metadata policy is validated.

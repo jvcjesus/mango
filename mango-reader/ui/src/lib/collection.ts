@@ -1,7 +1,30 @@
 import type { ReconciliationSummary } from './api';
 
+export type SeriesMetadata = {
+  summary: string | null;
+  publisher: string | null;
+  language: string | null;
+  creators: string[];
+  genres: string[];
+  tags: string[];
+  hasBookSummary: boolean;
+};
+
+export const fields = ['Series summary', 'Publisher', 'Language', 'Creators', 'Genres'] as const;
+export function metadataGaps(meta: SeriesMetadata) {
+  const present = [meta.summary?.trim(), meta.publisher?.trim(), meta.language?.trim(),
+    meta.creators.length, meta.genres.length];
+  return fields.filter((_, i) => !present[i]);
+}
+
+export function matchesText(title: string, meta: SeriesMetadata | undefined, query: string) {
+  const text = [title, meta?.publisher, ...(meta?.creators ?? []), ...(meta?.genres ?? []),
+    ...(meta?.tags ?? [])].join(' ').toLowerCase();
+  return query.trim().toLowerCase().split(/\s+/).every(word => text.includes(word));
+}
+
 export type Inventory = {
-  libraries: { language: string; series: { id: string; title: string; books: number }[] | null }[];
+  libraries: { language: string; series: { id: string; title: string; books: number; metadata?: SeriesMetadata }[] | null }[];
 };
 
 export function collectionRows(inventory: Inventory, checks: ReconciliationSummary[]) {
@@ -18,7 +41,8 @@ export function collectionRows(inventory: Inventory, checks: ReconciliationSumma
     seen.add(book.id);
     const matches = byId.get(book.id) ?? [];
     const check = matches.length === 1 ? matches[0] : null;
-    return [{ ...book, language, check, conflict: matches.length > 1 }];
+    const gaps = book.metadata ? metadataGaps(book.metadata) : [];
+    return [{ ...book, language, check, gaps, conflict: matches.length > 1 }];
   }));
   const review = checks.filter((r) =>
     !r.komgaSeriesId || (byId.get(r.komgaSeriesId)?.length ?? 0) > 1 ||

@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { get, getFollowedReconciliations, message, reconcileManga, type ReconciliationSummary } from '../lib/api';
-  import { collectionRows, readerBase, type Inventory } from '../lib/collection';
+  import { collectionRows, fields, matchesText, readerBase, type Inventory } from '../lib/collection';
   import { route } from '../lib/router.svelte';
   import { ago } from '../lib/util';
   import Icon from '../lib/Icon.svelte';
@@ -20,14 +20,31 @@
   let reader = $state('');
   let invalid = $state(false);
   let visible = $state(60);
+  let field = $state<string>('');
+  let genre = $state('');
+  let sort = $state('title');
   let missingOnly = $state(false);
   const review = $derived(route.query.get('view') === 'review');
   const inventory = $derived(collectionRows(data, checks));
   const owned = $derived(inventory.rows.filter((row) => row.books > 0));
-  const matching = $derived(owned.filter((row) =>
+  const genres = $derived([...new Set(owned.flatMap(row => row.metadata?.genres ?? []))].sort());
+  const scoped = $derived(owned.filter(row =>
     (language === 'All' || row.language === language) &&
-    row.title.toLowerCase().includes(search.trim().toLowerCase()) &&
+    (!genre || row.metadata?.genres.includes(genre)) &&
+    matchesText(row.title, row.metadata, search) &&
     (!missingOnly || row.check?.status === 'missing_volume')));
+  const matching = $derived.by(() => {
+    const rows = scoped.filter(row => !field || (field === 'any'
+      ? row.gaps.length > 0 : row.gaps.some(gap => gap === field)));
+    if (sort === 'books') rows.sort((a, b) => b.books - a.books);
+    if (sort === 'gaps') rows.sort((a, b) => b.gaps.length - a.gaps.length);
+    return rows;
+  });
+  function clearFilters() {
+    field = genre = search = '';
+    language = 'All';
+    missingOnly = false;
+  }
   const reviewed = $derived(new Set(inventory.review.map(r => r.komgaSeriesId)));
   const empty = $derived(inventory.rows.filter(row => row.books === 0 && !reviewed.has(row.id)));
   const reviewCount = $derived(inventory.review.length + empty.length);
@@ -101,7 +118,7 @@
         </div>
         {#if row.mangaId}
           <div class="actions">
-            <a href="#/title/{row.mangaId}" class="btn">Series</a>
+            <a href="#/title/{row.mangaId}" class="btn">Manage series</a>
             <button class="btn spot" disabled={!!checking} onclick={() => recheck(row)}>{checking === row.mangaId ? 'Checking…' : 'Recheck'}</button>
           </div>
         {:else}
@@ -117,17 +134,39 @@
       {/if}
   {:else}
     <div class="tools-row">
-      <input type="search" aria-label="Search Komga titles" placeholder="Search your books" bind:value={search} />
+      <input type="search" aria-label="Search Komga titles" placeholder="Title, creator, publisher or tag" bind:value={search} />
       <select aria-label="Library language" bind:value={language}>
         <option value="All">All libraries</option>
         {#each data.libraries as lib}<option value={lib.language}>{lib.language}</option>{/each}
       </select>
+      <select aria-label="Genre" bind:value={genre}>
+        <option value="">All genres</option>
+        {#each genres as label}<option value={label}>{label}</option>{/each}
+      </select>
+      <select aria-label="Missing metadata" bind:value={field}>
+        <option value="">All metadata</option>
+        <option value="any">Metadata gaps ({scoped.filter(row => row.gaps.length).length})</option>
+        {#each fields as label}
+          <option value={label}>Missing {label.toLowerCase()} ({scoped.filter(row => row.gaps.includes(label)).length})</option>
+        {/each}
+      </select>
+      <select aria-label="Sort series" bind:value={sort}>
+        <option value="title">Title A–Z</option>
+        <option value="books">Most books</option>
+        <option value="gaps">Most metadata gaps</option>
+      </select>
       <button class="btn pill" aria-pressed={missingOnly} class:spot={missingOnly} onclick={() => missingOnly = !missingOnly}>Missing volumes</button>
+      {#if search || genre || field || language !== 'All' || missingOnly}
+        <button class="btn" onclick={clearFilters}>Clear filters</button>
+      {/if}
     </div>
     <div class="summary">
       <strong>{matching.length} series · {matching.reduce((sum, row) => sum + row.books, 0)} books</strong>
       {#if reviewCount}<a href="#/library?view=review">{reviewCount} to check</a>{/if}
     </div>
+    {#if field}
+      <p class="muted">These fields are missing in the Komga index. Check the edition before changing metadata. <a href="#/settings/maintenance">Library maintenance</a></p>
+    {/if}
     <details>
       <summary>{reader ? 'Change Komga reader address' : 'Set up reading in Komga'}</summary>
       <p>Enter the Komga home address you use in this browser. Leave it blank to remove the link.</p>
@@ -144,6 +183,8 @@
           <div>
             <strong>{row.title}</strong>
             <small>{row.language} · {row.books} {row.books === 1 ? 'book' : 'books'}</small>
+            {#if row.metadata?.creators.length}<small>{row.metadata.creators.join(', ')}</small>{/if}
+            {#if row.gaps.length}<p class="gap">Missing {row.gaps.join(' · ').toLowerCase()}</p>{/if}
             {#if row.check?.status === 'missing_volume'}
               <p>Missing volumes {row.check.missingVolumes.join(', ')}</p>
             {:else if row.conflict || (row.check && row.check.status !== 'up_to_date')}
@@ -152,9 +193,25 @@
           </div>
         </div>
         <div class="actions">
-          {#if row.check?.mangaId}<a class="btn" href="#/title/{row.check.mangaId}">Series</a>{/if}
+          {#if row.check?.mangaId}<a class="btn" href="#/title/{row.check.mangaId}">Manage series</a>{/if}
           {#if reader}<a class="btn spot" target="_blank" rel="noreferrer" href="{reader}/series/{encodeURIComponent(row.id)}">Open in Komga</a>{/if}
         </div>
+        {#if row.metadata}
+          {@const meta = row.metadata}
+          <details class="metadata">
+            <summary>Metadata{meta.publisher ? ' · ' + meta.publisher : ''}{meta.genres.length ? ' · ' + meta.genres.slice(0, 3).join(', ') : ''}</summary>
+            <p>{meta.summary?.trim() || (meta.hasBookSummary ? 'Only a book synopsis is available.' : 'No series summary in Komga.')}</p>
+            <dl>
+              <dt>Publisher</dt><dd>{meta.publisher?.trim() || 'Unknown'}</dd>
+              <dt>Language</dt><dd>{meta.language?.trim() || 'Unknown'}</dd>
+              <dt>Genres</dt><dd>{meta.genres.join(', ') || 'None listed'}</dd>
+              {#if meta.tags.length}<dt>Tags</dt><dd>{meta.tags.join(', ')}</dd>{/if}
+              {#if row.check?.mangabakaId}
+                <dt>Saved match</dt><dd>MangaBaka #{row.check.mangabakaId} · {row.check.edition}</dd>
+              {/if}
+            </dl>
+          </details>
+        {/if}
       </article>
     {:else}
       {#if !error}<p>{owned.length ? 'No titles match these filters.' : 'No books returned by the available libraries.'}</p>{/if}
@@ -171,6 +228,13 @@
   header, article, .summary { justify-content: space-between; }
   header > div, article > div:first-child, input { flex: 1 1 16rem; min-width: 0; }
   article { background: var(--surface); border: 1px solid var(--line); padding: .85rem 1rem; border-radius: 1rem; overflow-wrap: anywhere; }
+  .metadata { flex-basis: 100%; border-top: 1px solid var(--line); padding-top: .65rem; min-width: 0; }
+  .metadata p { line-height: 1.55; margin-block: .8rem; white-space: pre-line; }
+  .metadata dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: .4rem 1rem; font-size: .9rem; }
+  dt { color: var(--muted); }
+  dd { margin: 0; }
+  .gap { font-size: .86rem; font-weight: 600; }
+  .tools-row select { max-width: 100%; }
   .identity { flex-wrap: nowrap; gap: 1rem; }
   .art { flex: 0 0 3rem; }
   small { display: block; color: var(--muted); margin-top: .3rem; }

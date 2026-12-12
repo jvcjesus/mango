@@ -29,6 +29,76 @@ pub struct KomgaSeries {
     pub books_count: i64,
 }
 
+// Inventory presentation is independent of the folder names used for identity matching.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InventorySeries {
+    #[serde(flatten)]
+    series: KomgaSeries,
+    metadata: Option<SeriesFields>,
+    books_metadata: Option<BookFields>,
+    #[serde(default)]
+    deleted: bool,
+}
+
+#[derive(Default, Deserialize)]
+struct SeriesFields {
+    title: Option<String>,
+    summary: Option<String>,
+    publisher: Option<String>,
+    language: Option<String>,
+    genres: Option<Vec<String>>,
+    tags: Option<Vec<String>>,
+}
+
+#[derive(Default, Deserialize)]
+struct BookFields {
+    authors: Option<Vec<Creator>>,
+    tags: Option<Vec<String>>,
+    summary: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Creator {
+    name: String,
+}
+
+impl InventorySeries {
+    fn display(self, library_id: &str) -> Option<serde_json::Value> {
+        if self.deleted || self.series.library_id != library_id {
+            return None;
+        }
+        let fields = self.metadata.unwrap_or_default();
+        let books = self.books_metadata.unwrap_or_default();
+        let genres = super::metadata::normalize_genres(&fields.genres.unwrap_or_default());
+        let mut tags = fields.tags.unwrap_or_default();
+        tags.extend(books.tags.unwrap_or_default());
+        let tags = super::metadata::normalize_tags(&tags, &genres);
+        let mut creators = Vec::new();
+        for creator in books.authors.unwrap_or_default() {
+            let name = creator.name.trim().to_owned();
+            if !name.is_empty() && !creators.contains(&name) {
+                creators.push(name);
+            }
+        }
+        let title = fields
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.series.name);
+        Some(serde_json::json!({
+            "id": self.series.id, "title": title, "books": self.series.books_count,
+            "metadata": {
+                "summary": fields.summary, "publisher": fields.publisher,
+                "language": fields.language, "genres": genres, "tags": tags,
+                "creators": creators,
+                "hasBookSummary": books.summary.is_some_and(|s| !s.trim().is_empty())
+            }
+        }))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KomgaBookMetadata {
@@ -309,7 +379,16 @@ impl KomgaClient {
         Ok(page.content)
     }
 
-    /// Lists series in Komga, optionally filtered by library.
+    /// Read display metadata for a configured library without fetching each book.
+    pub async fn inventory(&self, library_id: &str) -> Result<Vec<serde_json::Value>> {
+        let filters = [("library_id", library_id.to_owned())];
+        let series: Vec<InventorySeries> = self.all_pages("/api/v1/series", &filters).await?;
+        Ok(series
+            .into_iter()
+            .filter_map(|row| row.display(library_id))
+            .collect())
+    }
+
     pub async fn list_series(&self, library_id: Option<&str>) -> Result<Vec<KomgaSeries>> {
         let filters: Vec<(&str, String)> = library_id
             .map(|id| vec![("library_id", id.to_string())])
@@ -930,6 +1009,26 @@ pub fn find_matching_komga_series<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inventory_keeps_book_and_series_metadata_separate() {
+        let fixture = serde_json::json!({
+            "id": "a", "libraryId": "en", "name": "Folder", "booksCount": 2,
+            "metadata": {"title": "Display", "genres": ["action", "Action"]},
+            "booksMetadata": {"summary": "Volume 1", "authors": [{"name":"Writer"},{"name":"Writer"}]}
+        });
+        let parse = || serde_json::from_value::<InventorySeries>(fixture.clone()).unwrap();
+        assert!(parse().display("zh").is_none());
+        let row = parse().display("en").unwrap();
+        assert_eq!(row["title"], "Display");
+        assert!(row["metadata"]["summary"].is_null());
+        assert_eq!(row["metadata"]["hasBookSummary"], true);
+        assert_eq!(row["metadata"]["genres"], serde_json::json!(["Action"]));
+        assert_eq!(row["metadata"]["creators"], serde_json::json!(["Writer"]));
+        let mut removed = parse();
+        removed.deleted = true;
+        assert!(removed.display("en").is_none());
+    }
 
     #[tokio::test]
     async fn publication_requires_matching_path_even_when_number_and_series_match() {

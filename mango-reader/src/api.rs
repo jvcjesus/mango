@@ -2088,21 +2088,9 @@ async fn komga_inventory(Me(app): Me) -> Result<Json<Value>> {
             libraries.push(json!({"language": language, "series": null}));
             continue;
         }
-        let series = tokio::time::timeout(
-            std::time::Duration::from_secs(15),
-            client.list_series(Some(&id)),
-        )
-        .await;
-        let rows = match series {
-            Ok(Ok(series)) => Some(
-                series
-                    .into_iter()
-                    .filter(|s| s.library_id == id)
-                    .map(|s| json!({"id": s.id, "title": s.name, "books": s.books_count}))
-                    .collect::<Vec<_>>(),
-            ),
-            _ => None,
-        };
+        let series =
+            tokio::time::timeout(std::time::Duration::from_secs(15), client.inventory(&id)).await;
+        let rows = series.ok().and_then(Result::ok);
         libraries.push(json!({"language": language, "series": rows}));
     }
     if libraries.is_empty() {

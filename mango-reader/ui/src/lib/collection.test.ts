@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { collectionRows, readerBase } from './collection';
+import { collectionRows, readerBase, metadataGaps, matchesText } from './collection';
 import type { ReconciliationSummary } from './api';
 
 const check = (id: string) => ({ komgaSeriesId: id, title: 'Title', status: 'up_to_date' } as ReconciliationSummary);
@@ -21,4 +21,19 @@ it('keeps browser reader addresses free of credentials, tokens and script URLs',
   for (const url of ['javascript:alert(1)', 'https://a:b@example.org', 'https://reader.invalid/?key=x']) {
     expect(readerBase(url)).toBe('');
   }
+});
+
+const meta = {
+  summary: ' ', hasBookSummary: true, publisher: 'Publisher', language: null,
+  creators: ['Example Author'], genres: ['Drama'], tags: ['Period piece'],
+};
+
+it('distinguishes series metadata gaps from book summaries and library language', () => {
+  expect(metadataGaps(meta)).toEqual(['Series summary', 'Language']);
+  expect(metadataGaps({ ...meta, summary: 'Description', language: 'zh', tags: [] })).toEqual([]);
+});
+
+it('combines search terms across the title, creators, genres and tags', () => {
+  expect(matchesText('Title', meta, 'AUTHOR title Drama period')).toBe(true);
+  expect(matchesText('Title', meta, 'author horror')).toBe(false);
 });
