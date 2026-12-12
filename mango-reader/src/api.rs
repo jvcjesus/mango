@@ -348,6 +348,8 @@ pub fn router(state: Spaces) -> Router {
         .route("/chapters/{id}/progress", put(progress))
         .route("/library", get(library))
         .route("/library/komga", get(komga_inventory))
+        .route("/library/komga/{id}/books", get(komga_books))
+        .route("/library/komga/{id}/cover", get(komga_cover))
         .route("/library/bulk", post(bulk))
         .route("/library/receipts", get(get_library_receipts))
         .route("/library/receipts/{id}/verify", post(post_receipt_verify))
@@ -2055,6 +2057,47 @@ async fn unbind_track(Me(app): Me, Path((id, kind)): Path<(i64, i64)>) -> Result
 
 // ---------- library, categories, history ----------
 
+async fn scoped_komga(
+    app: &AppState,
+    id: &str,
+) -> Result<(
+    crate::pipeline::komga::KomgaClient,
+    crate::pipeline::komga::KomgaSeries,
+)> {
+    app.me.admin()?;
+    let (cfg, _, key) = app.pipeline.load_internal_config().await?;
+    if !cfg.komga_enabled || cfg.komga_url.is_none() {
+        return Err(AppError::bad_request("Connect Komga first."));
+    }
+    let client =
+        crate::pipeline::komga::KomgaClient::new(app.pipeline.http.clone(), cfg.komga_url, key);
+    let series = client
+        .scoped_series(id, &[cfg.komga_library_id, cfg.komga_chinese_library_id])
+        .await?;
+    Ok((client, series))
+}
+
+async fn komga_books(Me(app): Me, Path(id): Path<String>) -> Result<Json<Value>> {
+    let (client, series) = scoped_komga(&app, &id).await?;
+    let books = client.get_books_in_series(&id).await?;
+    Ok(Json(crate::pipeline::shelf::books(series, books)?))
+}
+
+async fn komga_cover(Me(app): Me, Path(id): Path<String>) -> Result<Response> {
+    let (client, series) = scoped_komga(&app, &id).await?;
+    let (mime, bytes) = client.thumbnail(&series).await?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, mime),
+            (header::CACHE_CONTROL, "private, max-age=300"),
+            (header::VARY, "Cookie"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
 /// Live, read-only inventory. Only return approved manga libraries, never roots or credentials.
 async fn komga_inventory(Me(app): Me) -> Result<Json<Value>> {
     app.me.admin()?;
@@ -2091,7 +2134,7 @@ async fn komga_inventory(Me(app): Me) -> Result<Json<Value>> {
         let series =
             tokio::time::timeout(std::time::Duration::from_secs(15), client.inventory(&id)).await;
         let rows = series.ok().and_then(Result::ok);
-        libraries.push(json!({"language": language, "series": rows}));
+        libraries.push(json!({"language": language, "libraryId": id, "series": rows}));
     }
     if libraries.is_empty() {
         return Err(AppError::bad_request(

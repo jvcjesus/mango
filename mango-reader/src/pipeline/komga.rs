@@ -379,6 +379,71 @@ impl KomgaClient {
         Ok(page.content)
     }
 
+    pub async fn scoped_series(
+        &self,
+        id: &str,
+        libraries: &[Option<String>],
+    ) -> Result<KomgaSeries> {
+        let absent = || AppError::not_found("Series unavailable in configured manga libraries.");
+        if id.is_empty()
+            || !id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+        {
+            return Err(absent());
+        }
+        let row: InventorySeries = self
+            .request_builder(reqwest::Method::GET, &format!("/api/v1/series/{id}"))
+            .send()
+            .await
+            .and_then(|r| r.error_for_status())
+            .map_err(|_| absent())?
+            .json()
+            .await
+            .map_err(|_| absent())?;
+        if row.deleted
+            || row.series.id != id
+            || row.series.library_id.trim().is_empty()
+            || !libraries
+                .iter()
+                .flatten()
+                .any(|lib| *lib == row.series.library_id)
+        {
+            return Err(absent());
+        }
+        Ok(row.series)
+    }
+
+    pub async fn thumbnail(&self, series: &KomgaSeries) -> Result<(&'static str, Vec<u8>)> {
+        let absent = || AppError::not_found("No Komga cover available.");
+        let mut response = self
+            .request_builder(
+                reqwest::Method::GET,
+                &format!("/api/v1/series/{}/thumbnail", series.id),
+            )
+            .send()
+            .await
+            .and_then(|r| r.error_for_status())
+            .map_err(|_| absent())?;
+        let mut data = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| absent())? {
+            if data.len() + chunk.len() > 5 * 1024 * 1024 {
+                return Err(absent());
+            }
+            data.extend_from_slice(&chunk);
+        }
+        let mime = if data.starts_with(&[255, 216, 255]) {
+            "image/jpeg"
+        } else if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+            "image/png"
+        } else if data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WEBP") {
+            "image/webp"
+        } else {
+            return Err(absent());
+        };
+        Ok((mime, data))
+    }
+
     /// Read display metadata for a configured library without fetching each book.
     pub async fn inventory(&self, library_id: &str) -> Result<Vec<serde_json::Value>> {
         let filters = [("library_id", library_id.to_owned())];

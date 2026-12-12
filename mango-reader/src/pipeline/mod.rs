@@ -11,6 +11,7 @@ mod cover;
 pub mod duplicates;
 pub mod komf;
 pub mod komga;
+pub mod shelf;
 pub mod mangabaka;
 pub mod metadata;
 pub mod metadata_review;
