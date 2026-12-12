@@ -3406,15 +3406,11 @@ export interface MonitoringActivityEntry {
 }
 
 export interface BatchApproveReviewQueueResponse {
-  total: number;
-  approved: number;
-  failed: number;
-  results: Array<{
-    candidateId: string;
-    volumeNumber: number;
-    queued: boolean;
-    error?: string | null;
-  }>;
+  totalRequested: number;
+  approvedCount: number;
+  failedCount: number;
+  results: BatchAcquireItemResult[];
+  message: string;
 }
 
 export const getMonitoringSettings = () =>
@@ -3430,7 +3426,7 @@ export const getReviewQueue = (status?: string) =>
   get<ReviewQueueItem[]>(status ? `/monitoring/review-queue?status=${encodeURIComponent(status)}` : '/monitoring/review-queue');
 
 export const approveReviewQueueItem = (id: number) =>
-  send<{ candidateId: string; volumeNumber: number; queued: boolean }>('POST', `/monitoring/review-queue/${id}/approve`, {});
+  send<BatchAcquireItemResult>('POST', `/monitoring/review-queue/${id}/approve`, {});
 
 export const rejectReviewQueueItem = (id: number, reason?: string) =>
   send<{ success: boolean; id: number; status: string }>('POST', `/monitoring/review-queue/${id}/reject`, { reason });
@@ -3439,7 +3435,7 @@ export const skipReviewQueueItem = (id: number, reason?: string) =>
   send<{ success: boolean; id: number; status: string }>('POST', `/monitoring/review-queue/${id}/skip`, { reason });
 
 export const batchApproveReviewQueue = (ids: number[]) =>
-  send<BatchApproveReviewQueueResponse>('POST', '/monitoring/review-queue/batch-approve', { ids });
+  send<BatchApproveReviewQueueResponse>('POST', '/monitoring/review-queue/batch-approve', { itemIds: ids });
 
 export const getMonitoringActivity = (limit = 50) =>
   get<MonitoringActivityEntry[]>(`/monitoring/activity?limit=${limit}`);

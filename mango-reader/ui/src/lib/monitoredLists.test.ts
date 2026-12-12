@@ -59,6 +59,7 @@ describe('M11 Monitored Followed Lists Selection UI', () => {
   describe('API Persistence & Error Rollback Contract', () => {
     it('persists selected trackedStatuses via updateMonitoringSettings', async () => {
       const mockResponse: MonitoringSettings = {
+        recommendationScope: 'mango_library_only',
         automationMode: 'review_before_acquisition',
         intervalHours: 12,
         trackedStatuses: ['reading', 'planning', 'paused'],

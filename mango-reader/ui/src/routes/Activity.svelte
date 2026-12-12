@@ -17,6 +17,7 @@
     type WatchersDashboardResponseDto,
     type TitleAvailabilityWatcherDto,
     type ReviewQueueItem,
+    type BatchApproveReviewQueueResponse,
     type MonitoringActivityEntry,
     type AutomationOverviewMetrics,
   } from '../lib/api';
@@ -74,16 +75,24 @@
   let expandedSeriesGroups = $state<Record<string, boolean>>({});
   let inspectingVolumeTarget = $state<{ mangaId: number; volume: number } | null>(null);
 
+  let reviewRequest = 0;
+  let lastBatch = $state<BatchApproveReviewQueueResponse | null>(null);
+
   async function loadReviewQueue() {
+    const request = ++reviewRequest;
+    selectedReviewIds = new Set();
+    reviewItems = [];
     reviewLoading = true;
     reviewError = null;
     try {
-      reviewItems = await getReviewQueue(reviewStatusFilter === 'all' ? undefined : reviewStatusFilter);
+      const rows = await getReviewQueue(reviewStatusFilter === 'all' ? undefined : reviewStatusFilter);
+      if (request === reviewRequest) reviewItems = rows;
     } catch (e) {
+      if (request !== reviewRequest) return;
       reviewError = message(e);
       toast.error(reviewError);
     } finally {
-      reviewLoading = false;
+      if (request === reviewRequest) reviewLoading = false;
     }
   }
 
@@ -172,7 +181,7 @@
     reviewActionBusy = true;
     try {
       const res = await approveReviewQueueItem(id);
-      toast.success(res.queued ? 'Approved & queued for download (view in In Progress tab)' : 'Approved');
+      toast.success(res.message || res.status);
       await loadReviewQueue();
     } catch (e) {
       toast.error(message(e));
@@ -214,8 +223,8 @@
     reviewActionBusy = true;
     try {
       const res = await batchApproveReviewQueue(ids);
-      toast.success(`Approved ${res.approved} of ${res.total} proposals (view in In Progress tab)`);
-      selectedReviewIds.clear();
+      lastBatch = res;
+      selectedReviewIds = new Set();
       await loadReviewQueue();
     } catch (e) {
       toast.error(message(e));
@@ -590,13 +599,27 @@
               >
                 <Icon name="check" size={14} /> Approve Selected
               </button>
-              <button class="btn subtle sm" onclick={() => selectedReviewIds.clear()}>
+              <button class="btn subtle sm" onclick={() => selectedReviewIds = new Set()}>
                 Clear
               </button>
             </div>
           {/if}
         </div>
       </div>
+
+      {#if lastBatch}
+        <section class="panel review-results" aria-label="Approval results">
+          <div class="batch-header">
+            <strong role="status">{lastBatch.message}</strong>
+            <button class="btn subtle sm" onclick={() => lastBatch = null}>Dismiss</button>
+          </div>
+          <ul>
+            {#each lastBatch.results as result}
+              <li><strong>Vol. {result.volumeNumber}</strong> · {result.status.replaceAll('_', ' ')} — {result.message}</li>
+            {/each}
+          </ul>
+        </section>
+      {/if}
 
       <Notice loading={reviewLoading} error={reviewError} retry={loadReviewQueue} />
 
@@ -708,7 +731,7 @@
                       <button
                         class="btn sm spot"
                         onclick={() => handleApproveReviewItem(group.primaryProposals[0].id)}
-                        disabled={reviewActionBusy}
+                        disabled={reviewActionBusy || !group.primaryProposals[0].isSafeToApprove}
                         title={`Approve Volume ${group.primaryProposals[0].volumeNumber}`}
                       >
                         <Icon name="check" size={14} /> Approve Next (Vol {group.primaryProposals[0].volumeNumber})
@@ -723,7 +746,7 @@
                     <div class="primary-proposals-section">
                       <div class="section-label-row">
                         <span class="section-label primary-label">
-                          <Icon name="check" size={13} /> Next Eligible Volumes (Recommended for Acquisition)
+                          <Icon name="check" size={13} /> Next volumes
                         </span>
                       </div>
 
@@ -733,7 +756,7 @@
                             <div class="prop-check-col">
                               <input
                                 type="checkbox"
-                                checked={selectedReviewIds.has(prop.id)}
+                                disabled={reviewActionBusy || !prop.isSafeToApprove} checked={selectedReviewIds.has(prop.id)}
                                 onchange={(e) => toggleReviewSelect(prop.id, e.currentTarget.checked)}
                                 aria-label={`Select Volume ${prop.volumeNumber}`}
                               />
@@ -781,8 +804,8 @@
                               <button
                                 class="btn sm spot"
                                 onclick={() => handleApproveReviewItem(prop.id)}
-                                disabled={reviewActionBusy}
-                                title="Approve candidate for acquisition"
+                                disabled={reviewActionBusy || !prop.isSafeToApprove}
+                                title={prop.isSafeToApprove ? 'Approve candidate for acquisition' : 'Check ownership and earlier missing volumes before approval'}
                               >
                                 <Icon name="check" size={13} /> Approve
                               </button>
@@ -832,7 +855,7 @@
                               <div class="prop-check-col">
                                 <input
                                   type="checkbox"
-                                  checked={selectedReviewIds.has(prop.id)}
+                                  disabled={reviewActionBusy || !prop.isSafeToApprove} checked={selectedReviewIds.has(prop.id)}
                                   onchange={(e) => toggleReviewSelect(prop.id, e.currentTarget.checked)}
                                   aria-label={`Select Volume ${prop.volumeNumber}`}
                                 />
@@ -874,7 +897,7 @@
                                 <button
                                   class="btn sm subtle"
                                   onclick={() => handleApproveReviewItem(prop.id)}
-                                  disabled={reviewActionBusy}
+                                  disabled={reviewActionBusy || !prop.isSafeToApprove}
                                 >
                                   Approve
                                 </button>
@@ -1191,6 +1214,11 @@
 {/if}
 
 <style>
+  .review-results { padding: 1rem; overflow-wrap: anywhere; }
+  .review-results .batch-header { display: flex; align-items: center; justify-content: space-between; gap: 1rem; }
+  .review-results ul { padding-left: 1.25rem; max-height: 16rem; overflow: auto; }
+  .review-results li { padding-block: .3rem; }
+
   .activity-page {
     max-width: var(--page-max-width, 1560px);
     margin: 0 auto;

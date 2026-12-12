@@ -841,22 +841,29 @@ pub async fn approve_review_queue_item(
     id: i64,
     user_id: Option<i64>,
 ) -> Result<BatchAcquireItemResult> {
-    let item = db.call(move |conn| get_review_queue_item(conn, id)).await?
-        .ok_or_else(|| AppError::not_found(format!("Review item #{id} not found")))?;
-
+    let (item, is_simulation) = db.call(move |conn| {
+        let item = get_review_queue_item(conn, id)?
+            .ok_or_else(|| AppError::not_found(format!("Review item #{id} not found")))?;
+        let scope = get_recommendation_scope(conn);
+        if item.status != "pending" || !item.is_safe_to_approve
+            || !calculate_acquisition_priority(conn, &item.series_title, item.volume_number).3
+            || !is_series_eligible_for_scope(conn, item.manga_id, &item.series_title, &scope)
+        {
+            return Err(AppError::bad_request("Proposal is no longer eligible. Refresh ownership and review earlier volumes."));
+        }
+        Ok((item, is_simulation_mode(conn)))
+    }).await?;
     let manga_id = item.manga_id.ok_or_else(|| {
         AppError::bad_request("Cannot approve item without associated manga ID")
     })?;
-
-    let is_simulation = db.call(|conn| Ok(is_simulation_mode(conn))).await?;
 
     let approve_req = ApproveCandidateRequest {
         dry_run: Some(is_simulation),
         authorization_token: None,
         user_id,
-        confirm_review: Some(true),
-        confirm_range: Some(true),
-        confirm_pack: Some(true),
+        confirm_review: Some(false),
+        confirm_range: Some(false),
+        confirm_pack: Some(false),
     };
 
     let resp = acquisition
@@ -864,39 +871,40 @@ pub async fn approve_review_queue_item(
         .await?;
 
     let current_time = now();
-    let status_str = if is_simulation { "simulated" } else { "approved" };
-
+    // Approval reports intent. Only verified inventory can resolve a watcher.
+    let outcome = resp.status.clone();
+    let expected_candidate = item.recommended_candidate_id.clone();
     db.call(move |conn| {
-        conn.execute(
-            "UPDATE acquisition_review_queue
-             SET status = ?1, updated_at = ?2
-             WHERE id = ?3",
-            params![status_str, current_time, id],
-        )?;
-
-        // Update watcher if exists
-        conn.execute(
-            "UPDATE release_availability_watchers
-             SET state = 'ACQUIRED', updated_at = ?1
-             WHERE series_id = ?2 AND ABS(volume_number - ?3) < 0.001",
-            params![current_time, item.series_id, item.volume_number],
-        )?;
-
-        // Log to activity
+        let tx = conn.transaction()?;
+        let action = match outcome.as_str() {
+            "dry_run_preview" => "simulated",
+            "queued" | "already_acquiring" => "approved",
+            "already_owned" => "skipped",
+            _ => return Err(AppError::bad_request("Unexpected acquisition response")),
+        };
+        if !is_simulation && action != "simulated" {
+            tx.execute(
+                "UPDATE acquisition_review_queue
+                 SET status = ?1, status_reason = ?2, updated_at = ?3
+                 WHERE id = ?4 AND status = 'pending' AND recommended_candidate_id = ?5",
+                params![action, outcome, current_time, id, expected_candidate],
+            )?;
+        }
         log_monitoring_activity_internal(
-            conn,
+            &tx,
             item.manga_id,
             &item.series_title,
             item.volume_number,
-            if is_simulation { "simulated" } else { "approved" },
+            action,
             &item.provider,
             &item.confidence,
             Some(item.quality_score),
-            Some("OPERATOR_APPROVED"),
-            &format!("Operator approved acquisition of {} Vol. {}", item.series_title, item.volume_number),
+            Some(&outcome),
+            &format!("{} Vol. {} — {}", item.series_title, item.volume_number, outcome),
             current_time,
         )?;
 
+        tx.commit()?;
         Ok(())
     }).await?;
 
@@ -1143,8 +1151,13 @@ fn map_review_queue_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ReviewQueueIt
         .and_then(|raw| serde_json::from_str::<Vec<f64>>(&raw).ok())
         .unwrap_or_default();
 
-    let raw_safe: bool = r.get::<_, i64>(23).map(|v| v != 0).unwrap_or(true);
-    let is_safe_to_approve = raw_safe && ownership_status != "unknown_ownership" && ownership_status != "unmapped_to_komga";
+    let raw_safe = r.get::<_, i64>(23)? == 1;
+    let volume = r.get::<_, f64>(4)?;
+    let is_safe_to_approve = raw_safe
+        && ownership_status == "confirmed_missing"
+        && !confirmed_owned_volumes.iter().any(|v| (v - volume).abs() < 0.001)
+        && (confirmed_missing_volumes.is_empty()
+            || confirmed_missing_volumes.iter().any(|v| (v - volume).abs() < 0.001));
 
     let selection_reason = Some(format!(
         "Discovered by {provider} (Score: {score:.0}) - {}",

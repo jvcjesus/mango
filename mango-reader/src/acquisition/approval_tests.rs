@@ -189,6 +189,37 @@ async fn test_manual_approval_dry_run_preview_inhibits_execution() {
     assert!(!res.already_acquiring);
     assert!(res.execution_id.is_none());
 
+    // The quick-approval path must keep both the review and watcher actionable in simulation.
+    db.call(|conn| {
+        conn.execute_batch(
+            "UPDATE series_reconciliations SET komga_series_id='k1', status='missing_volume',
+                 missing_volumes_count=1, missing_volumes_json='[10]' WHERE manga_id=1;
+             INSERT INTO acquisition_review_queue
+                 (id,manga_id,series_id,series_title,volume_number,recommended_candidate_id,
+                  provider,title,raw_title,quality_score,created_at,updated_at,is_safe_to_approve)
+             VALUES (1,1,'title:frieren','Frieren',10,'nyaa:1001','nyaa','v10','v10',95,100,100,1);
+             INSERT INTO release_availability_watchers
+                 (series_id,canonical_series_id,series_title,volume_number,market,edition,
+                  state,next_check_at,created_at,updated_at)
+             VALUES ('title:frieren','title:frieren','Frieren',10,'en','standard','REVIEW_REQUIRED',100,100,100);"
+        )?;
+        Ok(())
+    }).await.unwrap();
+    use crate::acquisition::monitoring::approve_review_queue_item;
+    let preview = approve_review_queue_item(&db, &svc, 1, Some(1)).await.unwrap();
+    assert_eq!(preview.status, "dry_run_preview");
+    db.call(|conn| {
+        let state: (String, String) = conn.query_row(
+            "SELECT q.status, w.state FROM acquisition_review_queue q
+             JOIN release_availability_watchers w USING(series_id) WHERE q.id=1",
+            [], |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(state, ("pending".into(), "REVIEW_REQUIRED".into()));
+        conn.execute("UPDATE acquisition_review_queue SET status='skipped'", [])?;
+        Ok(())
+    }).await.unwrap();
+    assert!(approve_review_queue_item(&db, &svc, 1, Some(1)).await.is_err());
+
     // Verify downloads queue has 0 rows (execution inhibited)
     let dl_count: i64 = db
         .call(|conn| {

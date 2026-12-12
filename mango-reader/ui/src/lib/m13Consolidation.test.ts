@@ -141,6 +141,8 @@ describe('Mango M13 — Unified Series Workspace, Acquisition Inbox & Lifecycle 
 
   describe('Acquisition Inbox Series Grouping & Priority Presentation', () => {
     const itemVol6: ReviewQueueItem = {
+      inLibrary: true, eligibilityReason: 'Library', komgaMappingStatus: 'mapped',
+      ownershipStatus: 'confirmed_missing', confirmedOwnedVolumes: [], confirmedMissingVolumes: [],
       id: 201,
       mangaId: 1092,
       seriesId: 'manga:1092',
@@ -162,6 +164,8 @@ describe('Mango M13 — Unified Series Workspace, Acquisition Inbox & Lifecycle 
     };
 
     const itemVol29: ReviewQueueItem = {
+      inLibrary: true, eligibilityReason: 'Library', komgaMappingStatus: 'mapped',
+      ownershipStatus: 'confirmed_missing', confirmedOwnedVolumes: [], confirmedMissingVolumes: [],
       id: 202,
       mangaId: 1092,
       seriesId: 'manga:1092',
@@ -406,6 +410,8 @@ describe('Mango M13 — Unified Series Workspace, Acquisition Inbox & Lifecycle 
 
     it('processes review queue proposals with string earlierMissingGaps without throwing TypeError', () => {
       const itemWithStringGaps: ReviewQueueItem = {
+        inLibrary: true, eligibilityReason: 'Library', komgaMappingStatus: 'mapped',
+      ownershipStatus: 'confirmed_missing', confirmedOwnedVolumes: [], confirmedMissingVolumes: [],
         id: 19,
         mangaId: 704,
         seriesId: 'manga:704',
@@ -428,6 +434,8 @@ describe('Mango M13 — Unified Series Workspace, Acquisition Inbox & Lifecycle 
       };
 
       const itemVol1: ReviewQueueItem = {
+        inLibrary: true, eligibilityReason: 'Library', komgaMappingStatus: 'mapped',
+      ownershipStatus: 'confirmed_missing', confirmedOwnedVolumes: [], confirmedMissingVolumes: [],
         id: 8,
         mangaId: 704,
         seriesId: 'manga:704',
@@ -462,6 +470,8 @@ describe('Mango M13 — Unified Series Workspace, Acquisition Inbox & Lifecycle 
 
     it('correctly populates otherProposals for approved and rejected items', () => {
       const approvedItem: ReviewQueueItem = {
+        inLibrary: true, eligibilityReason: 'Library', komgaMappingStatus: 'mapped',
+      ownershipStatus: 'confirmed_missing', confirmedOwnedVolumes: [], confirmedMissingVolumes: [],
         id: 12,
         mangaId: 1092,
         seriesId: 'manga:1092',
@@ -499,6 +509,8 @@ describe('Mango M13 — Unified Series Workspace, Acquisition Inbox & Lifecycle 
       };
 
       const itemVol1: ReviewQueueItem = {
+        inLibrary: true, eligibilityReason: 'Library', komgaMappingStatus: 'mapped',
+      ownershipStatus: 'confirmed_missing', confirmedOwnedVolumes: [], confirmedMissingVolumes: [],
         id: 259,
         mangaId: 508,
         seriesId: 'manga:508',

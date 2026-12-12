@@ -5563,6 +5563,7 @@ async fn post_review_queue_skip(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct BatchApproveRequest {
+    #[serde(alias = "ids")]
     item_ids: Vec<i64>,
 }
 
@@ -5635,7 +5636,7 @@ async fn post_review_queue_batch_approve(
             user_id,
         ).await {
             Ok(item_res) => {
-                approved_count += 1;
+                approved_count += usize::from(item_res.status == "queued");
                 results.push(item_res);
             }
             Err(e) => {
@@ -5656,7 +5657,7 @@ async fn post_review_queue_batch_approve(
         approved_count,
         failed_count,
         results,
-        message: format!("Approved {approved_count} item(s) (failed: {failed_count})"),
+        message: format!("Queued {approved_count} of {total_requested}. Failed or blocked: {failed_count}"),
     }))
 }
 

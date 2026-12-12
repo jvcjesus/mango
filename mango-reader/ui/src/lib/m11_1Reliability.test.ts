@@ -26,6 +26,8 @@ describe('Mango M11.1 Reliability & Sequential Acquisition Frontend Logic', () =
 
   describe('Review Queue Sequential Ranking & Safe Approval Badges', () => {
     const itemVol9: ReviewQueueItem = {
+      inLibrary: true, eligibilityReason: 'Library', komgaMappingStatus: 'mapped',
+      ownershipStatus: 'confirmed_missing', confirmedOwnedVolumes: [], confirmedMissingVolumes: [],
       id: 101,
       mangaId: 1092,
       seriesId: 'manga:1092',
@@ -47,6 +49,8 @@ describe('Mango M11.1 Reliability & Sequential Acquisition Frontend Logic', () =
     };
 
     const itemVol5: ReviewQueueItem = {
+      inLibrary: true, eligibilityReason: 'Library', komgaMappingStatus: 'mapped',
+      ownershipStatus: 'confirmed_missing', confirmedOwnedVolumes: [], confirmedMissingVolumes: [],
       id: 102,
       mangaId: 1092,
       seriesId: 'manga:1092',

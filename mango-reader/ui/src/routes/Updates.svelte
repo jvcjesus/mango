@@ -47,16 +47,23 @@
   let activityLoading = $state(false);
   let activityError = $state<string | null>(null);
 
+  let reviewRequest = 0;
+
   async function loadReviewQueue() {
+    const request = ++reviewRequest;
+    selectedReviewIds = new Set();
+    reviewItems = [];
     reviewLoading = true;
     reviewError = null;
     try {
-      reviewItems = await getReviewQueue(reviewStatusFilter === 'all' ? undefined : reviewStatusFilter);
+      const rows = await getReviewQueue(reviewStatusFilter === 'all' ? undefined : reviewStatusFilter);
+      if (request === reviewRequest) reviewItems = rows;
     } catch (e) {
+      if (request !== reviewRequest) return;
       reviewError = message(e);
       toast.error(reviewError);
     } finally {
-      reviewLoading = false;
+      if (request === reviewRequest) reviewLoading = false;
     }
   }
 
@@ -64,7 +71,7 @@
     reviewActionBusy = true;
     try {
       const res = await approveReviewQueueItem(id);
-      toast.success(res.queued ? 'Approved and queued for acquisition' : 'Approved');
+      toast.success(res.message || res.status);
       await loadReviewQueue();
     } catch (e) {
       toast.error(message(e));
@@ -107,8 +114,9 @@
     reviewActionBusy = true;
     try {
       const res = await batchApproveReviewQueue(ids);
-      toast.success(`Approved ${res.approved} of ${res.total} candidates`);
-      selectedReviewIds.clear();
+      if (res.failedCount) toast.error(res.message);
+      else toast.success(res.results.map((r) => r.message || r.status).join(' · '));
+      selectedReviewIds = new Set();
       await loadReviewQueue();
     } catch (e) {
       toast.error(message(e));
@@ -146,9 +154,9 @@
 
   function toggleReviewSelect(id: number, checked: boolean) {
     if (checked) {
-      selectedReviewIds.add(id);
+      selectedReviewIds = new Set([...selectedReviewIds, id]);
     } else {
-      selectedReviewIds.delete(id);
+      selectedReviewIds = new Set([...selectedReviewIds].filter((value) => value !== id));
     }
   }
 
@@ -1107,7 +1115,7 @@
           <button class="btn mini spot icon-text" onclick={handleBatchApprove} disabled={reviewActionBusy}>
             <Icon name="check" size={14} /> Approve Selected ({selectedReviewIds.size})
           </button>
-          <button class="btn mini text" onclick={() => selectedReviewIds.clear()}>
+          <button class="btn mini text" onclick={() => selectedReviewIds = new Set()}>
             Clear
           </button>
         {/if}
@@ -1171,7 +1179,7 @@
                   <label class="watcher-checkbox-label" title="Select for batch approval">
                     <input
                       type="checkbox"
-                      checked={selectedReviewIds.has(item.id)}
+                      disabled={reviewActionBusy || !item.isSafeToApprove} checked={selectedReviewIds.has(item.id)}
                       onchange={(e) => toggleReviewSelect(item.id, e.currentTarget.checked)}
                     />
                   </label>
@@ -1226,7 +1234,7 @@
                     <button
                       class="btn mini spot icon-text"
                       onclick={() => handleApproveReviewItem(item.id)}
-                      disabled={reviewActionBusy}
+                      disabled={reviewActionBusy || !item.isSafeToApprove}
                       title="Approve candidate and queue for acquisition"
                     >
                       <Icon name="check" size={13} /> Approve
