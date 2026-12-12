@@ -79,9 +79,38 @@ pub struct Queued {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct QueueView {
     pub paused: bool,
+    pub simulation: bool,
+    pub stopped_plans: Vec<StoppedPlan>,
     pub queue: Vec<Queued>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoppedPlan {
+    pub manga_id: i64,
+    pub title: String,
+    pub items: i64,
+    pub stopped_at: i64,
+}
+
+/// Keep historical failures out of the worker queue and omit provider payloads.
+fn stopped_plans(conn: &Connection) -> Result<Vec<StoppedPlan>> {
+    let mut stmt = conn.prepare(
+        "SELECT e.manga_id, m.title, count(*), max(e.updated_at)
+         FROM acquisition_executions e
+         JOIN manga m ON m.id = e.manga_id
+         JOIN acquisition_execution_items i ON i.execution_id = e.id
+         WHERE e.status = 'FAILED' AND i.status = 'FAILED' AND i.download_job_id IS NULL
+           AND NOT EXISTS (SELECT 1 FROM downloads d WHERE d.execution_item_id = i.id)
+         GROUP BY e.manga_id ORDER BY max(e.updated_at) DESC, e.manga_id",
+    )?;
+    let rows = stmt.query_map([], |row| Ok(StoppedPlan {
+        manga_id: row.get(0)?, title: row.get(1)?, items: row.get(2)?, stopped_at: row.get(3)?,
+    }))?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
 /// A chapter picked from the queue, with what its file name and ComicInfo need.
@@ -2805,6 +2834,9 @@ pub(crate) fn read_queue(conn: &Connection) -> Result<QueueView> {
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(QueueView {
+        simulation: crate::acquisition::auto_acquire::is_simulation_mode(conn)
+            || crate::acquisition::auto_acquire::is_auto_acquire_dry_run(conn),
+        stopped_plans: stopped_plans(conn)?,
         paused: settings::get::<bool>(conn, PAUSED).unwrap_or(false),
         queue,
     })

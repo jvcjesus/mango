@@ -272,7 +272,7 @@ pub fn validate_preflight_disk_space(
     temp_dir: &Path,
 ) -> StdResult<(), String> {
     let safety_buffer = 500 * 1024 * 1024; // 500 MB minimum buffer
-    let estimated_total_needed = (required_bytes as f64 * 2.5) as u64 + safety_buffer;
+    let estimated_total_needed = ((required_bytes as f64 * 2.5) as u64).saturating_add(safety_buffer);
 
     let dest_free = crate::downloads::free_space(dest_dir);
     let temp_free = crate::downloads::free_space(temp_dir);
@@ -286,10 +286,10 @@ pub fn validate_preflight_disk_space(
                     df >> 20
                 ));
             }
-            if tf < (required_bytes + safety_buffer) {
+            if tf < required_bytes.saturating_add(safety_buffer) {
                 return Err(format!(
                     "Insufficient temporary workspace disk space: required ~{} MB, available {} MB",
-                    (required_bytes + safety_buffer) >> 20,
+                    required_bytes.saturating_add(safety_buffer) >> 20,
                     tf >> 20
                 ));
             }
@@ -720,13 +720,19 @@ pub fn get_execution(conn: &Connection, execution_id: &str) -> Result<Option<Acq
 
     // Load items
     let mut stmt = conn.prepare(
-        "SELECT id, execution_id, provider, provider_candidate_id, frozen_candidate_json,
-                expected_units_json, expected_size, status, download_job_id,
-                verification_state, publication_state, retry_count, error_message,
-                created_at, updated_at
-         FROM acquisition_execution_items
-         WHERE execution_id = ?1
-         ORDER BY created_at ASC",
+        "SELECT i.id, i.execution_id, i.provider, i.provider_candidate_id, i.frozen_candidate_json,
+                i.expected_units_json, i.expected_size, i.status, i.download_job_id,
+                CASE WHEN r.id IS NULL THEN NULL
+                     WHEN r.verified_ownership = 1 AND length(trim(r.komga_book_id)) > 0
+                     THEN 'verified' ELSE 'pending' END,
+                CASE WHEN r.id IS NOT NULL THEN 'published' END,
+                i.retry_count, i.error_message, i.created_at, i.updated_at
+         FROM acquisition_execution_items i
+         LEFT JOIN chapters c ON c.id = i.download_job_id
+         LEFT JOIN publication_receipts r ON r.chapter_id = c.id AND r.manga_id = c.manga_id
+             AND r.canonical_path = c.download_path
+         WHERE i.execution_id = ?1
+         ORDER BY i.created_at ASC, i.rowid ASC",
     )?;
 
     let item_rows = stmt.query_map([execution_id], |r| {
@@ -868,6 +874,30 @@ pub fn update_execution_status(
     Ok(())
 }
 
+/// Close only failed preflight plans whose entire item set never reached the queue.
+/// A retry is still an explicit action. Do not charge the source for preflight failures.
+pub fn settle_unstarted_failures(conn: &Connection, execution: Option<&str>) -> Result<usize> {
+    Ok(conn.execute(
+        "UPDATE acquisition_execution_items
+         SET status = 'FAILED', updated_at = ?1,
+             error_message = COALESCE(error_message, 'Plan failed before queueing')
+         WHERE status = 'PENDING' AND download_job_id IS NULL
+           AND execution_id IN (
+             SELECT e.id FROM acquisition_executions e
+             WHERE e.status = 'FAILED' AND (?2 IS NULL OR e.id = ?2)
+               AND NOT EXISTS (
+                 SELECT 1 FROM acquisition_execution_items i
+                 WHERE i.execution_id = e.id AND
+                   (i.status != 'PENDING' OR i.download_job_id IS NOT NULL
+                    OR i.publication_state IS NOT NULL OR i.verification_state IS NOT NULL
+                    OR EXISTS (SELECT 1 FROM downloads d WHERE d.execution_item_id = i.id))
+               )
+               AND NOT EXISTS (SELECT 1 FROM downloads d WHERE d.execution_id = e.id)
+           )",
+        params![crate::db::now(), execution],
+    )?)
+}
+
 pub fn update_item_status(
     conn: &Connection,
     item_id: &str,
@@ -880,37 +910,34 @@ pub fn update_item_status(
         .unwrap_or_default()
         .as_secs() as i64;
 
-    conn.execute(
+    let previous: String = conn.query_row(
+        "SELECT status FROM acquisition_execution_items WHERE id = ?1", [item_id], |r| r.get(0),
+    )?;
+    let changed = conn.execute(
         "UPDATE acquisition_execution_items
          SET status = ?2,
              download_job_id = COALESCE(?3, download_job_id),
-             error_message = COALESCE(?4, error_message),
+             error_message = ?4,
              updated_at = ?5
-         WHERE id = ?1",
+         WHERE id = ?1 AND (status != ?2 OR download_job_id IS NOT COALESCE(?3, download_job_id)
+                            OR error_message IS NOT ?4)",
         params![item_id, status.as_str(), download_job_id, error_message, now],
     )?;
 
-    // Milestone v1.4: Record acquisition outcome into Source Intelligence
-    if status == ExecutionItemStatus::Completed || status == ExecutionItemStatus::Failed {
-        let item_cand: rusqlite::Result<(String, Option<String>)> = conn.query_row(
-            "SELECT candidate_json FROM acquisition_execution_items WHERE id = ?1",
+    // Polling an unchanged result must not count another attempt.
+    if changed > 0 && previous != status.as_str() && matches!(status, ExecutionItemStatus::Completed | ExecutionItemStatus::Failed) {
+        let (provider, frozen): (String, String) = conn.query_row(
+            "SELECT provider, frozen_candidate_json FROM acquisition_execution_items WHERE id = ?1",
             [item_id],
-            |r| {
-                let json_str: String = r.get(0)?;
-                let v: serde_json::Value = serde_json::from_str(&json_str).unwrap_or_default();
-                let prov = v.get("provider").and_then(|p| p.as_str()).unwrap_or("").to_string();
-                let upl = v.get("uploader").and_then(|u| u.as_str()).map(|s| s.to_string());
-                Ok((prov, upl))
-            },
-        );
-        if let Ok((prov, upl)) = item_cand {
-            if !prov.is_empty() {
-                let _ = crate::acquisition::intelligence::record_acquisition_outcome(
-                    conn,
-                    &prov,
-                    upl.as_deref(),
-                    status == ExecutionItemStatus::Completed,
-                );
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if let Ok(candidate) = serde_json::from_str::<NormalizedAcquisitionCandidate>(&frozen) {
+            if let Some(uploader) = candidate.uploader.as_deref().filter(|v| !v.trim().is_empty()) {
+                if crate::acquisition::intelligence::record_acquisition_outcome(
+                    conn, &provider, Some(uploader), status == ExecutionItemStatus::Completed,
+                ).is_err() {
+                    tracing::warn!("Could not update acquisition source statistics");
+                }
             }
         }
     }

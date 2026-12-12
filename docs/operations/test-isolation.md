@@ -24,3 +24,11 @@ For pending volume receipts, require the recorded manga and library, the mapped 
 - Verify a matching publication and a same-number, different-path fixture. Test an empty Komga series separately from a transport failure.
 - Rehearse recovery from a stopped transfer and delayed Komga indexing with mock services. Test a single selected file from a collection with an incomplete sibling.
 - For rollback, retain the read-only mounts and safe settings. Restore the previous image first if the schema is compatible. Restore a database only while stopped, after preserving subsequent work and checking settings in the restored copy. A pre-isolation backup can contain live write settings.
+
+## Failed plans and the download queue
+
+Mango closes unstarted child items when a plan fails before queueing. Startup repeats this check for historical failures. The parent must be failed and every item must still be pending, with no job ID, publication state, verification state or matching download. Mixed plans are left alone. The operation preserves frozen candidates, existing error messages and retry counts. It never contacts a provider, queues transfers or deletes files.
+
+Downloads groups failed items with no job by series under **Stopped before download**. These are historical attempts. A series can later be acquired through another plan. Inspect current ownership before explicitly retrying. A retry skips completed and skipped siblings and checks the remaining configured destinations. A saved chapter can complete retrieval, while publication and verification labels depend on the corresponding receipt and Komga book evidence.
+
+For upgrades, capture the database before the first start even if the schema version is unchanged. Check the pending count before and after a second restart. A second pass should settle zero additional items in the absence of new failures. Compare download, publication receipt and tracker mutation counts against the snapshot.

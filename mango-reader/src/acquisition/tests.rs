@@ -2562,6 +2562,21 @@ async fn test_matrix_44_idempotency_suite() {
     };
     let exec1 = svc.approve_and_create_execution(1, req1).await.unwrap();
 
+    // A failed preflight must never spawn work. Recovery is repeatable and retryable.
+    db.call(|conn| {
+        use crate::acquisition::execution::settle_unstarted_failures;
+        let tx = conn.transaction()?;
+        tx.execute("UPDATE acquisition_executions SET status='FAILED'", [])?;
+        assert_eq!(settle_unstarted_failures(&tx, None)?, 1);
+        assert_eq!(settle_unstarted_failures(&tx, None)?, 0);
+        let view = crate::downloads::read_queue(&tx)?;
+        assert!(view.queue.is_empty());
+        assert_eq!(view.stopped_plans.len(), 1);
+        assert_eq!(view.stopped_plans[0].items, 1);
+        tx.rollback()?;
+        Ok(())
+    }).await.unwrap();
+
     // B. Double execute request does not duplicate job
     let exec_res1 = svc.start_execution(exec1.id.clone()).await.unwrap();
     let initial_job_id = exec_res1.items[0].download_job_id;
@@ -2591,6 +2606,9 @@ async fn test_matrix_44_idempotency_suite() {
 
     let synced = svc.get_execution(&exec1.id).await.unwrap().unwrap();
     assert_eq!(synced.status, crate::acquisition::execution::ExecutionStatus::Completed);
+
+    assert!(synced.items[0].verification_state.is_none());
+    assert!(synced.items[0].publication_state.is_none());
 
     // Starting again after completion returns completed execution with zero requeueing
     let retry_completed = svc.start_execution(exec1.id.clone()).await.unwrap();
@@ -3612,4 +3630,37 @@ fn test_v1_4_source_intelligence_uploader_scoring() {
     assert!(why_low.iter().any(|w| w.contains("Low uploader historical reliability")));
     assert!(score_high > score_low);
     assert_eq!(score_high - score_low, 30.0); // +10 vs -20
+}
+
+#[test]
+fn failed_plan_recovery_preserves_linked_siblings_and_counts_outcomes_once() {
+    use crate::acquisition::execution::{
+        create_execution, settle_unstarted_failures, update_item_status, ExecutionItemStatus,
+    };
+    let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+    crate::db::migrate(&mut conn).unwrap();
+    conn.execute_batch(
+        "INSERT INTO manga (id, source_id, url, title) VALUES (1, 1, '/t', 'Title');
+         INSERT OR IGNORE INTO acquisition_profiles (id, name, created_at, updated_at)
+            VALUES ('default', 'Default', 0, 0);
+         INSERT INTO acquisition_plans (id, manga_id, profile_id, missing_units_json,
+            selected_candidates_json, confidence, state, created_at, refreshed_at)
+            VALUES ('plan_multi', 1, 'default', '[]', '[]', 'high', 'ready', 0, 0);",
+    ).unwrap();
+    let mut plan = dummy_plan_multi_items();
+    plan.selected_items[0].candidate.uploader = Some("fixture".into());
+    let exec = create_execution(&conn, &plan, &dummy_missing_summary()).unwrap();
+    let item = &exec.items[0];
+    conn.execute("INSERT OR IGNORE INTO source_intelligence (source_id,name,updated_at)
+                  VALUES (?1,'Fixture',0)", [&item.provider]).unwrap();
+    conn.execute("UPDATE acquisition_executions SET status='FAILED'", []).unwrap();
+    update_item_status(&conn, &item.id, ExecutionItemStatus::Queued, Some(42), None).unwrap();
+    assert_eq!(settle_unstarted_failures(&conn, None).unwrap(), 0);
+    for reason in ["Interrupted", "Interrupted", "Updated reason"] {
+        update_item_status(&conn, &item.id, ExecutionItemStatus::Failed, Some(42), Some(reason)).unwrap();
+    }
+    let report = crate::acquisition::intelligence::get_source_health(&conn, &item.provider)
+        .unwrap().unwrap();
+    assert_eq!(report.uploader_stats["fixture"].attempted_acquisitions, 1);
+    assert_eq!(settle_unstarted_failures(&conn, None).unwrap(), 0);
 }

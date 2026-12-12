@@ -262,7 +262,12 @@ export type Queued = {
   transferStatus?: string | null;
 };
 
-export type Queue = { paused: boolean; queue: Queued[] };
+export type Queue = {
+  paused: boolean;
+  queue: Queued[];
+  simulation: boolean;
+  stoppedPlans: { mangaId: number; title: string; items: number; stoppedAt: number }[];
+};
 
 export type ReaderInfo = {
   chapter: Chapter;

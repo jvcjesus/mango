@@ -554,6 +554,9 @@
           {#if totalAttentionCount > 0}
             · <span class="attention-badge">{totalAttentionCount} need attention</span>
           {/if}
+          {#if data?.simulation}
+            · <span class="paused-badge">Review approvals simulated</span>
+          {/if}
           {#if data?.paused}
             · <span class="paused-badge">Paused</span>
           {/if}
@@ -677,6 +680,23 @@
 
   {#if activeTab === 'queue'}
   <Notice {loading} {error} retry={() => load(false)} />
+
+  {#if data?.stoppedPlans?.length}
+    <details class="section-card stopped-plans">
+      <summary>
+        <strong>Stopped before download</strong>
+        <span class="muted">{data.stoppedPlans.reduce((sum, plan) => sum + plan.items, 0)} items in failed plans</span>
+      </summary>
+      <p class="muted">These past attempts never entered the queue. Open the series to check ownership and review a new plan. Nothing will retry automatically from this list.</p>
+      {#each data.stoppedPlans as plan (plan.mangaId)}
+        <a class="stopped-row" href="#/title/{plan.mangaId}">
+          <strong>{plan.title}</strong>
+          <span class="muted">{plan.items} {plan.items === 1 ? 'item' : 'items'} · {ago(plan.stoppedAt)}</span>
+          <Icon name="book" size={16} />
+        </a>
+      {/each}
+    </details>
+  {/if}
 
   <!-- SECTION 1: NEEDS ATTENTION -->
   {#if totalAttentionCount > 0}
@@ -1023,7 +1043,7 @@
                         {#if evt.destination}
                           · <span class="muted" title={evt.destination}>Canonical library</span>
                         {/if}
-                        · {ago(evt.timestamp * 1000)}
+                        · {ago(evt.timestamp > 1e11 ? Math.floor(evt.timestamp / 1000) : evt.timestamp)}
                       </span>
                       <div class="event-details">
                         {#if evt.optimizer_status && !evt.optimizer_status.startsWith('skipped')}
@@ -1075,7 +1095,7 @@
   <!-- EMPTY STATE -->
   {#if activeQueue.length === 0 && totalAttentionCount === 0 && totalCompletedCount === 0}
     <Notice>
-      Nothing is waiting. Acquisitions are triggered from a title's page, from Updates, or by background title rules.
+      The download queue is empty.
     </Notice>
   {/if}
 
@@ -1597,6 +1617,14 @@
 {/if}
 
 <style>
+  .stopped-plans { display: block; padding: 1rem; }
+  .stopped-plans summary { cursor: pointer; }
+  .stopped-plans summary span { margin-inline-start: .5rem; }
+  .stopped-plans p { margin-block: .75rem; }
+  .stopped-row { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; padding: .85rem 0; border-top: 1px solid var(--line); }
+  .stopped-row strong { flex: 1 1 14rem; overflow-wrap: anywhere; }
+  .stopped-row:hover strong, .stopped-row:focus-visible strong { text-decoration: underline; }
+
   .page {
     display: flex;
     flex-direction: column;

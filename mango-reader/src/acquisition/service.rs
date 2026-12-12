@@ -2198,9 +2198,14 @@ impl AcquisitionService {
             .await?;
         exec.status = ExecutionStatus::Preflight;
 
+        // Completed siblings are immutable across partial retries.
+        let finished = |item: &crate::acquisition::execution::AcquisitionExecutionItem| {
+            matches!(item.status, ExecutionItemStatus::Completed | ExecutionItemStatus::Skipped)
+        };
+
         // A. Profile check
         let profile = self.get_manga_profile(exec.manga_id).await?;
-        for item in &exec.items {
+        for item in exec.items.iter().filter(|item| !finished(item)) {
             if let Err(e) = crate::acquisition::execution::validate_preflight_profile(
                 &profile,
                 &item.frozen_candidate,
@@ -2221,39 +2226,37 @@ impl AcquisitionService {
             })
             .await?;
 
-        for item in &exec.items {
-            if let Err(e) = crate::acquisition::execution::validate_preflight_destination(
+        let mut destinations = std::collections::BTreeSet::new();
+        let mut remaining_bytes = 0u64;
+        for item in exec.items.iter().filter(|item| !finished(item)) {
+            match crate::acquisition::execution::validate_preflight_destination(
                 &item.frozen_candidate.language,
                 lib_dir.as_deref(),
                 zh_lib_dir.as_deref(),
             ) {
-                let err_msg = format!("Preflight destination check failed: {e}");
-                self.fail_execution(&eid, &err_msg).await?;
-                return Err(AppError::bad_request(err_msg));
+                Ok(path) => {
+                    destinations.insert(path);
+                    remaining_bytes = remaining_bytes.saturating_add(item.expected_size);
+                }
+                Err(e) => {
+                    let err_msg = format!("Preflight destination check failed: {e}");
+                    self.fail_execution(&eid, &err_msg).await?;
+                    return Err(AppError::bad_request(err_msg));
+                }
             }
         }
 
-        // C. Disk Space check
-        let target_dest = if exec
-            .items
-            .iter()
-            .any(|i| i.frozen_candidate.language.contains("zh"))
-        {
-            zh_lib_dir.as_deref().unwrap_or("/srv/media/manga-chinese")
-        } else {
-            lib_dir.as_deref().unwrap_or("/srv/media/manga")
-        };
-        let dest_path = Path::new(target_dest);
-        let temp_path = Path::new("/tmp");
-
-        if let Err(e) = crate::acquisition::execution::validate_preflight_disk_space(
-            exec.expected_total_bytes,
-            dest_path,
-            temp_path,
-        ) {
-            let err_msg = format!("Preflight disk check failed: {e}");
-            self.fail_execution(&eid, &err_msg).await?;
-            return Err(AppError::bad_request(err_msg));
+        // Check the actual configured roots. Two language roots may share one filesystem.
+        for path in destinations {
+            if let Err(e) = crate::acquisition::execution::validate_preflight_disk_space(
+                remaining_bytes,
+                &path,
+                &std::env::temp_dir(),
+            ) {
+                let err_msg = format!("Preflight disk check failed: {e}");
+                self.fail_execution(&eid, &err_msg).await?;
+                return Err(AppError::bad_request(err_msg));
+            }
         }
 
         // D. Existing Ownership reconciliation
@@ -2277,6 +2280,9 @@ impl AcquisitionService {
 
         let mut all_skipped = true;
         for item in &mut exec.items {
+            if finished(item) {
+                continue;
+            }
             let edition_owned = if item.frozen_candidate.provider_metadata["inspectPayload"] == true {
                 vec![]
             } else if let Some(edition) = item.frozen_candidate.provider_metadata
@@ -2384,7 +2390,7 @@ impl AcquisitionService {
         }
 
         for item in &exec.items {
-            if item.status == ExecutionItemStatus::Skipped {
+            if finished(item) {
                 continue;
             }
 
@@ -2419,7 +2425,7 @@ impl AcquisitionService {
         exec.status = ExecutionStatus::Queued;
 
         for item in &mut exec.items {
-            if item.status == ExecutionItemStatus::Skipped {
+            if finished(item) {
                 continue;
             }
 
@@ -2644,14 +2650,13 @@ impl AcquisitionService {
                 let eid = execution_id.to_string();
                 let r = reason.to_string();
                 move |conn| {
+                    let tx = conn.transaction()?;
                     crate::acquisition::execution::update_execution_status(
-                        conn,
-                        &eid,
-                        ExecutionStatus::Failed,
-                        Some(&r),
-                        None,
-                        Some(&r),
-                    )
+                        &tx, &eid, ExecutionStatus::Failed, Some(&r), None, Some(&r),
+                    )?;
+                    crate::acquisition::execution::settle_unstarted_failures(&tx, Some(&eid))?;
+                    tx.commit()?;
+                    Ok(())
                 }
             })
             .await
@@ -2695,8 +2700,12 @@ impl AcquisitionService {
                 }
 
                 let dl_row: Option<(String, Option<String>)> = conn.query_row(
-                    "SELECT state, error FROM downloads WHERE execution_item_id = ?1 OR chapter_id = ?2",
-                    rusqlite::params![&item.id, item.download_job_id],
+                    "SELECT state, error FROM downloads
+                     WHERE execution_item_id = ?1
+                        OR (execution_item_id IS NULL AND chapter_id = ?2
+                            AND (execution_id IS NULL OR execution_id = ?3))
+                     ORDER BY execution_item_id IS NULL LIMIT 1",
+                    rusqlite::params![&item.id, item.download_job_id, &eid],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 ).optional()?;
 
@@ -2779,15 +2788,14 @@ impl AcquisitionService {
                     }
                 } else if let Some(job_id) = item.download_job_id {
                     let ch_path: Option<String> = conn.query_row(
-                        "SELECT download_path FROM chapters WHERE id = ?1",
-                        [job_id],
+                        "SELECT download_path FROM chapters WHERE id = ?1 AND manga_id = ?2",
+                        [job_id, exec.manga_id],
                         |r| r.get(0),
                     ).optional()?.flatten();
 
-                    if ch_path.is_some() {
+                    if ch_path.is_some_and(|path| !path.trim().is_empty()) {
+                        // Completion is local. The execution read joins receipt evidence separately.
                         item.status = ExecutionItemStatus::Completed;
-                        item.publication_state = Some("published".to_string());
-                        item.verification_state = Some("verified".to_string());
                         crate::acquisition::execution::update_item_status(
                             conn,
                             &item.id,
@@ -2897,6 +2905,10 @@ impl AcquisitionService {
 
     pub async fn reconcile_executions_on_startup(&self) -> Result<()> {
         let pending_ids = self.db.call(|conn| {
+            let settled = crate::acquisition::execution::settle_unstarted_failures(conn, None)?;
+            if settled > 0 {
+                tracing::info!(settled, "Reconciled items in plans that failed before queueing");
+            }
             let mut stmt = conn.prepare(
                 "SELECT id FROM acquisition_executions
                  WHERE status IN ('PREFLIGHT', 'REVALIDATING', 'QUEUED', 'DOWNLOADING', 'NEEDS_REVIEW', 'IMPORTING', 'VERIFYING', 'PUBLISHING', 'RECONCILING')",
