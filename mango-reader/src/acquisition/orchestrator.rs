@@ -860,13 +860,7 @@ pub fn get_automation_overview_metrics(conn: &Connection) -> Result<AutomationOv
         )
         .unwrap_or(0);
 
-    let pending_reviews: usize = conn
-        .query_row(
-            "SELECT COUNT(*) FROM acquisition_review_queue WHERE status = 'pending'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
+    let pending_reviews = super::monitoring::list_review_queue(conn, Some("pending"))?.len();
 
     let retry_scheduled: usize = conn
         .query_row(

@@ -97,40 +97,76 @@ pub(crate) struct PersistedCandidate {
     pub published_at: Option<i64>,
 }
 
+/// Alias only through a stored reconciliation. A shared torrent or chapter
+/// number is not evidence that the requested volume is already in flight.
+pub(crate) fn active_volume(conn: &rusqlite::Connection, manga: i64, volume: f64) -> Result<bool> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT c.name,d.retrieval_identity_json FROM downloads d
+         JOIN chapters c ON c.id=d.chapter_id
+         WHERE (c.manga_id=?1 OR c.manga_id IN (
+             SELECT related.id FROM manga base JOIN manga related
+               ON COALESCE(related.catalog_manga_id,related.id)=COALESCE(base.catalog_manga_id,base.id)
+             WHERE base.id=?1
+         ) OR c.manga_id IN (
+             SELECT manga_id FROM series_reconciliations WHERE series_id='manga:'||?1
+         ) OR 'manga:'||c.manga_id IN (
+             SELECT series_id FROM series_reconciliations WHERE manga_id=?1
+         )) AND (d.state!='failed' OR d.retrieved_path IS NOT NULL OR d.published_path IS NOT NULL)"
+    )?;
+    let rows = stmt.query_map([manga], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+    })?;
+    for row in rows {
+        let (name, json) = row?;
+        let number = match json
+            .as_deref()
+            .and_then(|j| serde_json::from_str::<super::edition::RetrievalIdentity>(j).ok())
+        {
+            Some(identity) => match identity.requested_unit {
+                super::AcquisitionReleaseUnit::Volume(v) => Some(v),
+                super::AcquisitionReleaseUnit::Chapter(_) => None,
+                _ => crate::release::parse_volume(&name),
+            },
+            None => crate::release::parse_volume(&name),
+        };
+        if number.is_some_and(|n| (n - volume).abs() < 0.001) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn recorded_volume(conn: &rusqlite::Connection, manga: i64, volume: f64) -> Result<bool> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT canonical_path FROM acquisition_history
+         WHERE manga_id=?1 AND outcome IN ('published','completed') AND canonical_path IS NOT NULL",
+    )?;
+    for path in stmt.query_map([manga], |r| r.get::<_, String>(0))? {
+        let path = path?;
+        if Path::new(&path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .and_then(crate::release::parse_volume)
+            .is_some_and(|v| (volume - v).abs() < 0.001)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 impl AcquisitionService {
-    /// Explicitly approves a discovered candidate release for a logical volume,
-    /// revalidating target, ownership, provider capability, and queue state before
-    /// routing into the existing planner and execution pipeline.
-    pub async fn approve_candidate(
+    async fn saved_release(
         &self,
         manga_id: i64,
+        title: String,
+        s_id: String,
         volume: f64,
         candidate_id: &str,
-        req: ApproveCandidateRequest,
-    ) -> Result<ApproveCandidateResponse> {
-        // 1. Resolve series title and reconciliation identity
-        let (title, s_id) = self
-            .db
-            .call(move |conn| {
-                let info: Option<(String, Option<String>)> = conn
-                    .query_row(
-                        "SELECT m.title, sr.series_id
-                         FROM manga m
-                         LEFT JOIN series_reconciliations sr ON sr.manga_id = m.id
-                         WHERE m.id = ?1",
-                        [manga_id],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
-                    .optional()?;
-                let (t, s) = info.ok_or_else(|| AppError::not_found("Manga title not found"))?;
-                let sid = s.unwrap_or_else(|| format!("title:{}", normalize_title(&t)));
-                Ok((t, sid))
-            })
-            .await?;
-
+    ) -> Result<PersistedCandidate> {
         let norm_series_id = format!("title:{}", normalize_title(&title));
         let c_id_str = candidate_id.to_string();
-        let sid_query = s_id.clone();
+        let sid_query = s_id;
 
         // 2. Load persisted candidate from database (authoritative server-side record)
         let candidate_opt: Option<PersistedCandidate> = self
@@ -142,15 +178,18 @@ impl AcquisitionService {
                             score, score_explanation, download_url, magnet_url, info_hash,
                             seeders, leechers, published_at
                      FROM discovered_release_candidates
-                     WHERE (series_id = ?1 OR series_id = ?2)
+                     WHERE (series_id = ?1 OR series_id = ?5 OR
+                            (series_id = ?2 AND NOT EXISTS (
+                                SELECT 1 FROM manga WHERE lower(title)=lower(?6) AND id != ?7
+                            )))
                        AND ABS(volume_number - ?3) < 0.001
                        AND candidate_id = ?4
-                     LIMIT 1",
+                     ORDER BY series_id = ?1 DESC, series_id = ?5 DESC LIMIT 1",
                 )?;
 
                 let cand = stmt
                     .query_row(
-                        params![sid_query, norm_series_id, volume, c_id_str],
+                        params![sid_query, norm_series_id, volume, c_id_str, format!("manga:{manga_id}"), title, manga_id],
                         |r| {
                             Ok(PersistedCandidate {
                                 series_id: r.get(0)?,
@@ -182,11 +221,63 @@ impl AcquisitionService {
             })
             .await?;
 
-        let candidate = candidate_opt.ok_or_else(|| {
+        let release = candidate_opt.ok_or_else(|| {
             AppError::not_found(format!(
-                "Candidate '{candidate_id}' not found or stale for Volume {volume}"
+                "Release not found or stale for Volume {volume}. Search again and select a current release."
             ))
         })?;
+        if let Some(found) = super::edition::edition_from_title(&release.raw_title) {
+            let expected = self
+                .db
+                .call(move |conn| {
+                    Ok(
+                        crate::sync::reconciliation::get_reconciliation_for_manga(conn, manga_id)?
+                            .map(|r| super::edition::normalize_edition(&r.edition)),
+                    )
+                })
+                .await?;
+            if expected.is_some_and(|e| !e.is_empty() && e != found) {
+                return Err(AppError::bad_request(
+                    "Different edition detected — edition substitution rejected. Review the series match first.",
+                ));
+            }
+        }
+        Ok(release)
+    }
+
+    /// Explicitly approves a discovered candidate release for a logical volume,
+    /// revalidating target, ownership, provider capability, and queue state before
+    /// routing into the existing planner and execution pipeline.
+    pub async fn approve_candidate(
+        &self,
+        manga_id: i64,
+        volume: f64,
+        candidate_id: &str,
+        req: ApproveCandidateRequest,
+    ) -> Result<ApproveCandidateResponse> {
+        // 1. Resolve series title and reconciliation identity
+        let (title, s_id) = self
+            .db
+            .call(move |conn| {
+                let t: String = conn
+                    .query_row("SELECT title FROM manga WHERE id=?1", [manga_id], |r| {
+                        r.get(0)
+                    })
+                    .optional()?
+                    .ok_or_else(|| AppError::not_found("Manga title not found"))?;
+                let rec =
+                    crate::sync::reconciliation::get_reconciliation_for_manga(conn, manga_id)?;
+                let sid = rec
+                    .as_ref()
+                    .map(|r| r.series_id.clone())
+                    .unwrap_or_else(|| format!("manga:{manga_id}"));
+                Ok((t, sid))
+            })
+            .await?;
+
+        let candidate = self
+            .saved_release(manga_id, title.clone(), s_id.clone(), volume, candidate_id)
+            .await?;
 
         // 3. Verify provider capability
         if candidate.provider != "nyaa" && candidate.provider != "madokami" {
@@ -348,45 +439,9 @@ impl AcquisitionService {
         }
 
         // C. Durable publication history check
-        let is_in_history: bool = self
+        let is_in_history = self
             .db
-            .call(move |conn| {
-                let vol_int = volume.round() as i64;
-                let pat1 = format!("%v{vol_int}.cbz");
-                let pat2 = format!("%v{:02}.cbz", vol_int);
-                let pat3 = format!("%Vol%{vol_int}.cbz");
-                let pat4 = format!("%Volume%{vol_int}.cbz");
-                let pat5 = format!("%v{vol_int}%");
-                let pat6 = format!("%v{:02}%", vol_int);
-
-                let exists: bool = conn
-                    .query_row(
-                        "SELECT EXISTS(
-                            SELECT 1 FROM acquisition_history
-                            WHERE manga_id = ?1
-                              AND outcome IN ('published', 'completed')
-                              AND (
-                                canonical_path LIKE ?2
-                                OR canonical_path LIKE ?3
-                                OR canonical_path LIKE ?4
-                                OR canonical_path LIKE ?5
-                                OR canonical_path LIKE ?6
-                                OR canonical_path LIKE ?7
-                                OR release_name LIKE ?2
-                                OR release_name LIKE ?3
-                                OR release_name LIKE ?4
-                                OR release_name LIKE ?5
-                                OR release_name LIKE ?6
-                                OR release_name LIKE ?7
-                              )
-                        )",
-                        params![manga_id, pat1, pat2, pat3, pat4, pat5, pat6],
-                        |r| r.get(0),
-                    )
-                    .unwrap_or(false);
-
-                Ok(exists)
-            })
+            .call(move |conn| recorded_volume(conn, manga_id, volume))
             .await?;
 
         if is_in_history {
@@ -401,44 +456,9 @@ impl AcquisitionService {
         }
 
         // 7. Active Acquisition Check (Downloads Queue / Duplicate Safety)
-        let hash_check = candidate.info_hash.clone();
-        let is_active_acquiring: bool = self
+        let is_active_acquiring = self
             .db
-            .call(move |conn| {
-                // Check by chapter volume number in downloads
-                let mut stmt = conn.prepare(
-                    "SELECT c.name, c.chapter_number, d.torrent_hash
-                     FROM downloads d
-                     JOIN chapters c ON c.id = d.chapter_id
-                     WHERE c.manga_id = ?1 AND d.state != 'failed'",
-                )?;
-
-                let rows = stmt.query_map([manga_id], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?, r.get::<_, Option<String>>(2)?))
-                })?;
-
-                for row in rows.flatten() {
-                    let (name, num, thash) = row;
-                    if let Some(ref h1) = hash_check {
-                        if let Some(ref h2) = thash {
-                            if h1.eq_ignore_ascii_case(h2) {
-                                return Ok(true);
-                            }
-                        }
-                    }
-
-                    let parsed = crate::release::parse_release(&name, num);
-                    if parsed.release_type == crate::release::ReleaseType::Volume {
-                        if (parsed.volume.unwrap_or(num) - volume).abs() < 0.001 {
-                            return Ok(true);
-                        }
-                    } else if (num - volume).abs() < 0.001 {
-                        return Ok(true);
-                    }
-                }
-
-                Ok(false)
-            })
+            .call(move |conn| active_volume(conn, manga_id, volume))
             .await?;
 
         if is_active_acquiring {
@@ -465,6 +485,12 @@ impl AcquisitionService {
         } else {
             crate::acquisition::nyaa::classify_release(&candidate.raw_title)
         };
+        if matches!(classified_unit, AcquisitionReleaseUnit::Volume(v) if (v-volume).abs() >= 0.001)
+        {
+            return Err(AppError::bad_request(
+                "Release number mismatch — volume substitution rejected. Select the correct volume.",
+            ));
+        }
         let unit = match classified_unit {
             AcquisitionReleaseUnit::Unknown => AcquisitionReleaseUnit::Volume(volume),
             other => other,
@@ -836,82 +862,29 @@ impl AcquisitionService {
         let (title, s_id, mb_id, target_edition) = self
             .db
             .call(move |conn| {
-                let info: Option<(String, Option<String>, Option<i64>, Option<String>)> = conn
-                    .query_row(
-                        "SELECT m.title, sr.series_id, sr.mangabaka_id, sr.edition
-                         FROM manga m
-                         LEFT JOIN series_reconciliations sr ON sr.manga_id = m.id
-                         WHERE m.id = ?1",
-                        [manga_id],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                    )
-                    .optional()?;
-                let (t, s, mb, ed) = info.ok_or_else(|| AppError::not_found("Manga title not found"))?;
-                let sid = s.unwrap_or_else(|| format!("title:{}", normalize_title(&t)));
-                let edition = ed.unwrap_or_else(|| "Standard".to_string());
+                let t: String = conn
+                    .query_row("SELECT title FROM manga WHERE id=?1", [manga_id], |r| {
+                        r.get(0)
+                    })
+                    .optional()?
+                    .ok_or_else(|| AppError::not_found("Manga title not found"))?;
+                let rec =
+                    crate::sync::reconciliation::get_reconciliation_for_manga(conn, manga_id)?;
+                let sid = rec
+                    .as_ref()
+                    .map(|r| r.series_id.clone())
+                    .unwrap_or_else(|| format!("manga:{manga_id}"));
+                let mb = rec.as_ref().and_then(|r| r.mangabaka_id);
+                let edition = rec
+                    .map(|r| r.edition)
+                    .unwrap_or_else(|| "Standard".to_string());
                 Ok((t, sid, mb, edition))
             })
             .await?;
 
-        let norm_series_id = format!("title:{}", normalize_title(&title));
-        let c_id_str = candidate_id.to_string();
-        let sid_query = s_id.clone();
-
-        // 2. Load persisted candidate
-        let candidate_opt: Option<PersistedCandidate> = self
-            .db
-            .call(move |conn| {
-                let mut stmt = conn.prepare(
-                    "SELECT series_id, volume_number, candidate_id, provider, provider_item_id,
-                            title, raw_title, match_type, size_bytes, uploader, is_trusted, is_digital,
-                            score, score_explanation, download_url, magnet_url, info_hash,
-                            seeders, leechers, published_at
-                     FROM discovered_release_candidates
-                     WHERE (series_id = ?1 OR series_id = ?2)
-                       AND ABS(volume_number - ?3) < 0.001
-                       AND candidate_id = ?4
-                     LIMIT 1",
-                )?;
-
-                let cand = stmt
-                    .query_row(
-                        params![sid_query, norm_series_id, volume, c_id_str],
-                        |r| {
-                            Ok(PersistedCandidate {
-                                series_id: r.get(0)?,
-                                volume_number: r.get(1)?,
-                                candidate_id: r.get(2)?,
-                                provider: r.get(3)?,
-                                provider_item_id: r.get(4)?,
-                                title: r.get(5)?,
-                                raw_title: r.get(6)?,
-                                match_type: r.get(7)?,
-                                size_bytes: r.get(8)?,
-                                uploader: r.get(9)?,
-                                is_trusted: r.get::<_, i64>(10)? != 0,
-                                is_digital: r.get::<_, i64>(11)? != 0,
-                                score: r.get(12)?,
-                                score_explanation: r.get(13)?,
-                                download_url: r.get(14)?,
-                                magnet_url: r.get(15)?,
-                                info_hash: r.get(16)?,
-                                seeders: r.get(17)?,
-                                leechers: r.get(18)?,
-                                published_at: r.get(19)?,
-                            })
-                        },
-                    )
-                    .optional()?;
-
-                Ok(cand)
-            })
+        let candidate = self
+            .saved_release(manga_id, title.clone(), s_id.clone(), volume, candidate_id)
             .await?;
-
-        let candidate = candidate_opt.ok_or_else(|| {
-            AppError::not_found(format!(
-                "Candidate '{candidate_id}' not found or stale for Volume {volume}"
-            ))
-        })?;
 
         // 3. Provider & Backend verification
         let (cfg, has_token) = self.load_internal_config().await?;
@@ -965,45 +938,9 @@ impl AcquisitionService {
             }
         }
 
-        let is_in_history: bool = self
+        let is_in_history = self
             .db
-            .call(move |conn| {
-                let vol_int = volume.round() as i64;
-                let pat1 = format!("%v{vol_int}.cbz");
-                let pat2 = format!("%v{:02}.cbz", vol_int);
-                let pat3 = format!("%Vol%{vol_int}.cbz");
-                let pat4 = format!("%Volume%{vol_int}.cbz");
-                let pat5 = format!("%v{vol_int}%");
-                let pat6 = format!("%v{:02}%", vol_int);
-
-                let exists: bool = conn
-                    .query_row(
-                        "SELECT EXISTS(
-                            SELECT 1 FROM acquisition_history
-                            WHERE manga_id = ?1
-                              AND outcome IN ('published', 'completed')
-                              AND (
-                                canonical_path LIKE ?2
-                                OR canonical_path LIKE ?3
-                                OR canonical_path LIKE ?4
-                                OR canonical_path LIKE ?5
-                                OR canonical_path LIKE ?6
-                                OR canonical_path LIKE ?7
-                                OR release_name LIKE ?2
-                                OR release_name LIKE ?3
-                                OR release_name LIKE ?4
-                                OR release_name LIKE ?5
-                                OR release_name LIKE ?6
-                                OR release_name LIKE ?7
-                              )
-                        )",
-                        params![manga_id, pat1, pat2, pat3, pat4, pat5, pat6],
-                        |r| r.get(0),
-                    )
-                    .unwrap_or(false);
-
-                Ok(exists)
-            })
+            .call(move |conn| recorded_volume(conn, manga_id, volume))
             .await?;
 
         if is_in_history {
@@ -1011,43 +948,9 @@ impl AcquisitionService {
         }
 
         // 5. Active acquisition check
-        let hash_check = candidate.info_hash.clone();
-        let is_active_acquiring: bool = self
+        let is_active_acquiring = self
             .db
-            .call(move |conn| {
-                let mut stmt = conn.prepare(
-                    "SELECT c.name, c.chapter_number, d.torrent_hash
-                     FROM downloads d
-                     JOIN chapters c ON c.id = d.chapter_id
-                     WHERE c.manga_id = ?1 AND d.state != 'failed'",
-                )?;
-
-                let rows = stmt.query_map([manga_id], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?, r.get::<_, Option<String>>(2)?))
-                })?;
-
-                for row in rows.flatten() {
-                    let (name, num, thash) = row;
-                    if let Some(ref h1) = hash_check {
-                        if let Some(ref h2) = thash {
-                            if h1.eq_ignore_ascii_case(h2) {
-                                return Ok(true);
-                            }
-                        }
-                    }
-
-                    let parsed = crate::release::parse_release(&name, num);
-                    if parsed.release_type == crate::release::ReleaseType::Volume {
-                        if (parsed.volume.unwrap_or(num) - volume).abs() < 0.001 {
-                            return Ok(true);
-                        }
-                    } else if (num - volume).abs() < 0.001 {
-                        return Ok(true);
-                    }
-                }
-
-                Ok(false)
-            })
+            .call(move |conn| active_volume(conn, manga_id, volume))
             .await?;
 
         // 6. Hard eligibility check

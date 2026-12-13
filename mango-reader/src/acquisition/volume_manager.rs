@@ -151,7 +151,16 @@ pub struct VolumeManagerBatchPlanResponse {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ApprovedRelease {
+    pub volume: f64,
+    pub candidate_id: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct VolumeManagerBatchAcquireRequest {
+    #[serde(default)]
+    pub selections: Vec<ApprovedRelease>,
     pub selected_volumes: Vec<f64>,
     pub dry_run: Option<bool>,
 }
@@ -175,6 +184,37 @@ pub struct VolumeManagerBatchAcquireResponse {
     pub skipped_count: usize,
     pub results: Vec<BatchAcquireItemResult>,
     pub message: String,
+}
+
+fn check_selection(
+    selections: &[ApprovedRelease],
+    volume: f64,
+    candidate: Option<&str>,
+) -> Result<()> {
+    let mut selected = selections.iter().filter(|s| s.volume == volume);
+    if candidate.is_none()
+        || selected.next().map(|s| s.candidate_id.as_str()) != candidate
+        || selected.next().is_some()
+    {
+        return Err(crate::error::AppError::bad_request(
+            "The selection has changed. Preview the releases again before downloading.",
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn batch_preview_must_match_each_exact_release_once() {
+    let selection = ApprovedRelease {
+        volume: 8.0,
+        candidate_id: "madokami:/A%21".into(),
+    };
+    let single = std::slice::from_ref(&selection);
+    assert!(check_selection(single, 8.0, Some("madokami:/A%21")).is_ok());
+    assert!(check_selection(single, 8.0, Some("madokami:/A!")).is_err());
+    assert!(check_selection(single, 9.0, Some("madokami:/A%21")).is_err());
+    assert!(check_selection(&[], 8.0, None).is_err());
+    assert!(check_selection(&[selection.clone(), selection], 8.0, Some("madokami:/A%21")).is_err());
 }
 
 fn format_volume_label(vol: f64) -> String {
@@ -245,10 +285,10 @@ pub fn get_volume_manager_summary_with_ownership(
                     total_official_volumes, owned_volumes_json, missing_volumes_json,
                     future_volumes_json, review_reason, komga_series_id
              FROM series_reconciliations
-             WHERE manga_id = ?1 OR manga_id = ?2 OR (title = ?3 AND ?3 != '')
+             WHERE manga_id = ?1 OR manga_id = ?2 OR series_id = 'manga:' || ?1 OR series_id = 'manga:' || ?2
              ORDER BY (manga_id = ?1) DESC, (manga_id = ?2) DESC, updated_at DESC
              LIMIT 1",
-            params![manga_id, effective_catalog_id, title],
+            params![manga_id, effective_catalog_id],
             |r| {
                 Ok((
                     r.get(0)?,
@@ -388,11 +428,11 @@ pub fn get_volume_manager_summary_with_ownership(
     let target_vols: Vec<f64> = conn
         .prepare(
             "SELECT volume_number FROM release_discovery_targets
-             WHERE manga_id = ?1 OR manga_id = ?2 OR series_id = ?3 OR series_title = ?4",
+             WHERE manga_id = ?1 OR manga_id = ?2 OR series_id = ?3",
         )
         .and_then(|mut stmt| {
             let rows = stmt.query_map(
-                params![manga_id, effective_catalog_id, series_id, title],
+                params![manga_id, effective_catalog_id, series_id],
                 |r| r.get(0),
             )?;
             Ok(rows.filter_map(|r| r.ok()).collect())
@@ -407,10 +447,10 @@ pub fn get_volume_manager_summary_with_ownership(
     let receipt_vols: Vec<f64> = conn
         .prepare(
             "SELECT volume_number FROM publication_receipts
-             WHERE (manga_id = ?1 OR manga_id = ?2 OR series_title = ?3) AND volume_number IS NOT NULL",
+             WHERE (manga_id = ?1 OR manga_id = ?2 OR manga_id IN (SELECT id FROM manga WHERE catalog_manga_id = ?2)) AND volume_number IS NOT NULL",
         )
         .and_then(|mut stmt| {
-            let rows = stmt.query_map(params![manga_id, effective_catalog_id, title], |r| r.get(0))?;
+            let rows = stmt.query_map(params![manga_id, effective_catalog_id], |r| r.get(0))?;
             Ok(rows.filter_map(|r| r.ok()).collect())
         })
         .unwrap_or_default();
@@ -458,13 +498,13 @@ pub fn get_volume_manager_summary_with_ownership(
         "SELECT id, volume_number, canonical_path, file_size_bytes, file_sha256,
                 published_at, verified_ownership, verified_at
          FROM publication_receipts
-         WHERE (manga_id = ?1 OR manga_id = ?2 OR series_title = ?3
+         WHERE (manga_id = ?1 OR manga_id = ?2 OR manga_id IN (SELECT manga_id FROM series_reconciliations WHERE series_id = ?3)
                 OR manga_id IN (SELECT id FROM manga WHERE catalog_manga_id = ?2))
            AND volume_number IS NOT NULL
          ORDER BY published_at DESC",
     ) {
         if let Ok(rows) = stmt.query_map(
-            params![manga_id, effective_catalog_id, title],
+            params![manga_id, effective_catalog_id, series_id],
             |r| {
                 let vol: f64 = r.get(1)?;
                 let k = (vol * 1000.0).round() as i64;
@@ -529,6 +569,7 @@ pub fn get_volume_manager_summary_with_ownership(
          FROM downloads d
          JOIN chapters c ON c.id = d.chapter_id
          WHERE (c.manga_id = ?1 OR c.manga_id = ?2
+                OR c.manga_id IN (SELECT manga_id FROM series_reconciliations WHERE series_id='manga:'||?1)
                 OR c.manga_id IN (SELECT id FROM manga WHERE catalog_manga_id = ?2))
            AND d.state NOT IN ('completed')
          ORDER BY d.chapter_id DESC",
@@ -541,13 +582,13 @@ pub fn get_volume_manager_summary_with_ownership(
             let ext_job: Option<String> = r.get(4)?;
             let vol = crate::release::parse_volume(&c_name)
                 .or_else(|| crate::release::parse_release(&c_name, ch_num).volume)
-                .unwrap_or(ch_num);
+                .unwrap_or(-1.0);
             let k = (vol * 1000.0).round() as i64;
             let job_id = ext_job.unwrap_or_else(|| format!("dl-{}", ch_id));
             Ok((k, ActiveJobRow { job_id, stage: state }))
         }) {
             for item in rows.flatten() {
-                active_jobs_map.entry(item.0).or_insert(item.1);
+                active_jobs_map.insert(item.0, item.1);
             }
         }
     }
@@ -624,10 +665,10 @@ pub fn get_volume_manager_summary_with_ownership(
     if let Ok(mut stmt) = conn.prepare(
         "SELECT volume_number, release_date, release_date_precision, date_type, status
          FROM release_discovery_targets
-         WHERE manga_id = ?1 OR manga_id = ?2 OR series_id = ?3 OR series_title = ?4",
+         WHERE manga_id = ?1 OR manga_id = ?2 OR series_id = ?3",
     ) {
         if let Ok(rows) = stmt.query_map(
-            params![manga_id, effective_catalog_id, series_id, title],
+            params![manga_id, effective_catalog_id, series_id],
             |r| {
                 let vol: f64 = r.get(0)?;
                 let k = (vol * 1000.0).round() as i64;
@@ -736,7 +777,12 @@ pub fn get_volume_manager_summary_with_ownership(
                 // Every released unowned volume is missing released
                 missing_released_count += 1;
             }
-            if candidate_count > 0 {
+            if candidate_count > 0
+                && !in_progress
+                && !is_published
+                && !is_future
+                && is_authoritative
+            {
                 candidate_available_count += 1;
             }
         }
@@ -752,25 +798,32 @@ pub fn get_volume_manager_summary_with_ownership(
         } else if in_progress {
             let st = active_job.map(|j| j.stage.as_str()).unwrap_or("queued");
             match st {
+                "staged" => (
+                    "staged".to_string(),
+                    "Downloaded · Awaiting processing".to_string(),
+                ),
                 "queued" => ("queued".to_string(), "Queued for Acquisition".to_string()),
                 "approved" => ("selected".to_string(), "Selected for Acquisition".to_string()),
                 "downloaded" => ("downloaded".to_string(), "Downloaded · Unverified".to_string()),
-                "verifying" => ("verifying".to_string(), "Validating Archive".to_string()),
+                "verifying" => ("verifying".to_string(), "Waiting for Komga".to_string()),
                 "needs_review" | "metadata_wait" | "paused" => {
                     ("review_required".to_string(), "Awaiting Review / Metadata".to_string())
                 }
                 _ => ("downloading".to_string(), format!("Acquiring · {st}")),
             }
+        } else if is_future {
+            (
+                "unreleased".to_string(),
+                "Unreleased / Upcoming".to_string(),
+            )
+        } else if !is_authoritative {
+            ("uncertain".to_string(), "Uncertain Authority".to_string())
         } else if candidate_count > 0 {
             let prov_display = top_provider.as_deref().unwrap_or("Verified");
             (
                 "candidate_available".to_string(),
                 format!("Missing · {prov_display} candidate available"),
             )
-        } else if is_future {
-            ("unreleased".to_string(), "Unreleased / Upcoming".to_string())
-        } else if !is_authoritative {
-            ("uncertain".to_string(), "Uncertain Authority".to_string())
         } else {
             ("missing_released".to_string(), "Released · Missing".to_string())
         };
@@ -1152,6 +1205,17 @@ pub async fn acquire_volume_manager_batch(
         })
         .await?;
 
+    // Validate the entire preview before submitting even one item.
+    if req.dry_run == Some(false) {
+        for item in plan.items.iter().filter(|item| item.is_eligible) {
+            check_selection(
+                &req.selections,
+                item.volume_number,
+                item.candidate_id.as_deref(),
+            )?;
+        }
+    }
+
     let mut results = Vec::new();
     let mut queued_count = 0;
     let mut simulated_count = 0;
@@ -1175,9 +1239,9 @@ pub async fn acquire_volume_manager_batch(
             dry_run: req.dry_run,
             authorization_token: None, // one-click invisible authorization!
             user_id,
-            confirm_review: Some(true),
-            confirm_range: Some(true),
-            confirm_pack: Some(true),
+            confirm_review: Some(false),
+            confirm_range: Some(false),
+            confirm_pack: Some(false),
         };
 
         match acquisition
@@ -1491,6 +1555,14 @@ mod tests {
         assert_eq!(v2.volume_number, 2.0);
         assert_eq!(v2.display_status, "missing_released");
         assert!(!v2.is_owned);
+
+        conn.execute_batch("ALTER TABLE chapters ADD COLUMN name TEXT;
+            INSERT INTO chapters (id,manga_id,chapter_number,name) VALUES (1,1092,8,'Volume 08'),(2,1092,9,'Chapter 09');
+            INSERT INTO downloads(chapter_id,state,added_at) VALUES (1,'staged',1),(2,'downloading',1);").unwrap();
+        let summary = get_volume_manager_summary(&conn, 1092).unwrap();
+        assert_eq!(summary.volumes[7].display_status, "staged");
+        assert!(!summary.volumes[7].is_owned);
+        assert!(!summary.volumes[8].in_progress);
     }
 
     #[test]

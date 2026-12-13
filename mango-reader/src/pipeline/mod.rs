@@ -92,6 +92,7 @@ impl VerificationPolicy {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AcquisitionOutcome {
+    Staged,
     Complete(PathBuf),
     PublishedPendingKomga(PathBuf),
     PublishedPendingMetadata(PathBuf),
@@ -885,7 +886,7 @@ impl Pipeline {
         let (config, mb_token, komga_key) = self.load_internal_config().await?;
 
         if !config.enabled {
-            return Ok(AcquisitionOutcome::Complete(source_cbz.to_path_buf()));
+            return Ok(AcquisitionOutcome::Staged);
         }
 
         publisher::verify_cbz_integrity(source_cbz)?;

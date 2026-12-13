@@ -706,7 +706,7 @@ pub fn list_all_watchers(
         "SELECT d.manga_id, c.volume_number
          FROM downloads d
          JOIN chapters c ON c.id = d.chapter_id
-         WHERE d.state IN ('queued', 'downloading', 'processing', 'validating')",
+         WHERE d.state IN ('queued', 'downloading', 'processing', 'validating', 'staged', 'verifying', 'metadata_wait', 'metadata_review', 'metadata_failed')",
     ) {
         if let Ok(dl_rows) = stmt_dl.query_map([], |r| {
             Ok((r.get::<_, i64>(0)?, r.get::<_, Option<f64>>(1)?))

@@ -871,3 +871,65 @@ async fn test_m8_11_auto_publish_manual_setting_toggle() {
 
     let _ = fs::remove_dir_all(&temp_dir);
 }
+
+#[tokio::test]
+async fn encoded_candidate_and_staged_volume_follow_explicit_alias_only() {
+    let (svc, db, dir) = setup_test_service("alias");
+    let key = "madokami:/F/Frieren%21%20v10.cbz";
+    seed_manga_and_candidate(&db, 10, 10.0, key);
+    db.now(|c| {
+        c.execute("DELETE FROM series_reconciliations", [])?;
+        c.execute(
+            "UPDATE discovered_release_candidates SET series_id='manga:10', provider='madokami'",
+            [],
+        )?;
+        c.execute(
+            "INSERT INTO manga (id,source_id,url,title) VALUES (20,2,'/other','Frieren')",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    svc.request_manual_acquisition_review(10, 10.0, key, None)
+        .await
+        .unwrap();
+    assert!(svc
+        .request_manual_acquisition_review(20, 10.0, key, None)
+        .await
+        .is_err());
+    assert!(svc
+        .request_manual_acquisition_review(10, 11.0, key, None)
+        .await
+        .is_err());
+    assert!(svc
+        .request_manual_acquisition_review(10, 10.0, "madokami:/F/Frieren! v10.cbz", None)
+        .await
+        .is_err());
+    db.now(|c| {
+        c.execute("INSERT INTO series_reconciliations (series_id,manga_id,title,status,edition,last_reconciled_at,updated_at)
+            VALUES ('manga:10',20,'Frieren','active','standard',100,100)", [])?;
+        c.execute("INSERT INTO chapters(id,manga_id,url,name,chapter_number,source_order,fetched_at)
+            VALUES (33,20,'/release','Chapter 10',10,0,1)", [])?;
+        c.execute("INSERT INTO downloads(chapter_id,state,position,attempts,added_at) VALUES (33,'staged',0,0,1)", [])?;
+        assert!(!super::approval::active_volume(c, 10, 10.0)?);
+        c.execute("UPDATE chapters SET name='Volume 10' WHERE id=33", [])?;
+        assert!(super::approval::active_volume(c, 10, 10.0)?);
+        Ok(())
+    }).unwrap();
+    svc.request_manual_acquisition_review(20, 10.0, key, None)
+        .await
+        .unwrap();
+    db.now(|c| {
+        c.execute(
+            "UPDATE discovered_release_candidates SET raw_title='Frieren Deluxe Edition v10'",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    assert!(svc
+        .request_manual_acquisition_review(20, 10.0, key, None)
+        .await
+        .is_err());
+    let _ = fs::remove_dir_all(dir);
+}

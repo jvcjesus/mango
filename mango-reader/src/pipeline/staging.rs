@@ -361,18 +361,21 @@ fn classify_staging_file(
              FROM downloads d
              JOIN chapters c ON c.id = d.chapter_id
              JOIN manga m ON m.id = c.manga_id
-             WHERE d.retrieved_path = ?1
+             WHERE d.retrieved_path = ?1 OR d.retrieved_path = ?2
                 OR c.download_path = ?1
                 OR ?1 LIKE '%' || c.download_path
              LIMIT 1",
-            [&path_str],
+            rusqlite::params![
+                &path_str,
+                path.strip_prefix(downloads_dir).ok().and_then(Path::to_str)
+            ],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()?;
 
     if let Some((ch_id, m_id, title, state, pub_path)) = dl_ref {
         match state.as_str() {
-            "downloading" | "queued" => {
+            "downloading" | "queued" | "staged" => {
                 return Ok(StagingItem {
                     file_path: path_str,
                     file_name,

@@ -522,7 +522,7 @@ pub fn calculate_acquisition_priority(
                      JOIN chapters c ON c.id = d.chapter_id
                      JOIN manga m ON m.id = c.manga_id
                      WHERE m.title = ?1 AND ABS(c.chapter_number - ?2) < 0.001
-                       AND d.state IN ('queued', 'downloading', 'processing', 'validating', 'completed')
+                       AND d.state IN ('queued', 'downloading', 'processing', 'validating', 'completed', 'staged', 'verifying', 'metadata_wait', 'metadata_review')
                      LIMIT 1",
                     params![series_title, vol],
                     |_| Ok(true)
@@ -637,6 +637,13 @@ pub fn list_review_queue(conn: &Connection, status: Option<&str>) -> Result<Vec<
         // Post-filter: If volume is confirmed owned in Komga reconciliation, do not return as pending proposal
         if item.status == "pending" && item.confirmed_owned_volumes.iter().any(|&v| (v - item.volume_number).abs() < 0.001) {
             continue;
+        }
+        if item.status == "pending" {
+            if let Some(id) = item.manga_id {
+                if super::approval::active_volume(conn, id, item.volume_number)? {
+                    continue;
+                }
+            }
         }
         list.push(item);
     }

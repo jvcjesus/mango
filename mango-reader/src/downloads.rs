@@ -545,7 +545,7 @@ impl Downloads {
             .call(move |conn| {
                 let sql = match chapter {
                     Some(id) => format!("SELECT backend_type, external_job_id FROM downloads WHERE chapter_id = {id} AND external_job_id IS NOT NULL"),
-                    None => "SELECT backend_type, external_job_id FROM downloads WHERE external_job_id IS NOT NULL".to_string(),
+                    None => "SELECT backend_type, external_job_id FROM downloads WHERE external_job_id IS NOT NULL AND state != 'staged'".to_string(),
                 };
                 let mut stmt = conn.prepare(&sql)?;
                 let rows = stmt
@@ -615,7 +615,7 @@ impl Downloads {
                     Some(id) => {
                         conn.execute("DELETE FROM downloads WHERE chapter_id = ?1", [id])?
                     }
-                    None => conn.execute("DELETE FROM downloads", [])?,
+                    None => conn.execute("DELETE FROM downloads WHERE state != 'staged'", [])?,
                 };
                 Ok(())
             })
@@ -624,6 +624,25 @@ impl Downloads {
 
     /// Gives a parked chapter a fresh set of tries.
     pub async fn retry(&self, chapter: i64) -> Result<()> {
+        let staged =
+            self.db
+                .call(move |c| {
+                    Ok(c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM downloads WHERE chapter_id=?1 AND state='staged')",
+            [chapter], |r| r.get::<_, bool>(0),
+        )?)
+                })
+                .await?;
+        if staged {
+            let Some(pipeline) = &self.pipeline else {
+                return Err(AppError::bad_request("Processing is unavailable."));
+            };
+            if !pipeline.load_config().await?.enabled {
+                return Err(AppError::bad_request(
+                    "Archive saved. Enable processing in Settings → Publication before resuming.",
+                ));
+            }
+        }
         let has_canonical: bool = self
             .db
             .call(move |c| {
@@ -1117,6 +1136,17 @@ impl Downloads {
 
     /// Works through the queue, one chapter at a time. Never returns.
     pub async fn run(self) {
+        // Older disabled pipelines logged the staging path as canonical. Repair only
+        // the exact recorded archive, before publication recovery consults history.
+        let root = self.dir.clone();
+        if self
+            .db
+            .call(move |conn| repair_staging_history(conn, &root))
+            .await
+            .is_err()
+        {
+            tracing::error!("Unable to reconcile staged download history");
+        }
         // Whatever was being fetched when Mango stopped starts over,
         // but downloads that were already published durably remain published (do NOT redownload!).
         let _ = Self::run_startup_recovery(&self.db).await;
@@ -1383,7 +1413,20 @@ impl Downloads {
                 }
             }
 
-            let outcome = if job.backend_type == "torbox" {
+            let outcome = if let Some(rel) = &job.retrieved_path {
+                // A durable retrieval is never permission to fetch another release.
+                let path = self.dir.join(rel);
+                if Path::new(rel)
+                    .components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_)))
+                    && path.is_file()
+                    && crate::pipeline::publisher::verify_cbz_integrity(&path).is_ok()
+                {
+                    Ok(Some((rel.clone(), 1)))
+                } else {
+                    Err(AppError::bad_request("Saved archive missing or invalid. Inspect staging before downloading again."))
+                }
+            } else if job.backend_type == "torbox" {
                 match self.handle_torbox_job(&job).await {
                     Ok(Some(res)) => Ok(Some(res)),
                     Ok(None) => {
@@ -1551,6 +1594,32 @@ impl Downloads {
                                 })
                                 .await;
                             continue;
+                        }
+                        Ok(crate::pipeline::AcquisitionOutcome::Staged) => {
+                            self.tracker.release_worker(ch_id);
+                            if job.source_type != "reader"
+                                || job.backend_type != "internal"
+                                || job.retrieved_path.is_some()
+                                || job.retrieval_identity_json.is_some()
+                            {
+                                let rel = relative_path.clone();
+                                let bytes = cbz_file
+                                    .metadata()
+                                    .map(|m| m.len() as i64)
+                                    .unwrap_or_default();
+                                if let Err(e) = self
+                                    .db
+                                    .call(move |conn| stage_archive(conn, ch_id, &rel, bytes))
+                                    .await
+                                {
+                                    final_outcome = Err(e);
+                                } else {
+                                    *self.live_stage.lock().unwrap_or_else(|e| e.into_inner()) =
+                                        None;
+                                    continue;
+                                }
+                            }
+                            // Reader-only chapters still use the offline shelf's normal record path.
                         }
                         Ok(crate::pipeline::AcquisitionOutcome::Complete(destination)) => {
                             if let Some(acq) = &self.acquisition {
@@ -2776,7 +2845,12 @@ pub(crate) fn read_queue(conn: &Connection) -> Result<QueueView> {
             } else {
                 None
             };
-            let status_message = if state == "verifying" || state.starts_with("metadata_") {
+            let status_message = if state == "staged" {
+                Some(
+                    "Archive saved. Awaiting processing before publication and Komga verification."
+                        .to_string(),
+                )
+            } else if state == "verifying" || state.starts_with("metadata_") {
                 Some(
                     error
                         .clone()
@@ -2957,6 +3031,72 @@ pub(crate) fn next_job(conn: &Connection) -> Result<Option<Job>> {
 }
 
 /// Writes down how a fetch ended: saved, put back, or failed with a later try or none.
+fn repair_staging_history(conn: &Connection, root: &Path) -> Result<()> {
+    let mut stmt = conn.prepare(
+        "SELECT d.chapter_id,d.retrieved_path,h.id,h.canonical_path
+         FROM downloads d JOIN acquisition_history h ON h.chapter_id=d.chapter_id
+         WHERE d.published_path IS NULL AND d.retrieved_path IS NOT NULL
+         AND h.outcome='completed' AND h.canonical_path IS NOT NULL
+         AND NOT EXISTS(SELECT 1 FROM publication_receipts p WHERE p.chapter_id=d.chapter_id)",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, i64>(2)?,
+            r.get::<_, String>(3)?,
+        ))
+    })?;
+    for row in rows {
+        let (chapter, relative, id, recorded) = row?;
+        if Path::new(&relative)
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+            && root.join(relative) == Path::new(&recorded)
+        {
+            conn.execute(
+                "UPDATE acquisition_history SET outcome='staged', canonical_path=NULL
+                WHERE id=?1 AND chapter_id=?2",
+                params![id, chapter],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn stage_archive(conn: &Connection, chapter: i64, relative: &str, bytes: i64) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    if tx.execute(
+        "UPDATE downloads SET state='staged', retrieved_path=?2, bytes_downloaded=?3, total_bytes=?3,
+         error=NULL, retry_at=NULL, is_stalled=0 WHERE chapter_id=?1 AND published_path IS NULL
+         AND state IN ('downloading','staged')", params![chapter, relative, bytes],
+    )? == 0 {
+        return Err(AppError::bad_request("Download changed while staging"));
+    }
+    tx.execute(
+        "UPDATE acquisition_execution_items SET status='NEEDS_REVIEW', updated_at=unixepoch()
+        WHERE id=(SELECT execution_item_id FROM downloads WHERE chapter_id=?1)
+        AND status IN ('QUEUED','DOWNLOADING','IMPORTING')",
+        [chapter],
+    )?;
+    tx.execute(
+        "UPDATE acquisition_executions SET status='NEEDS_REVIEW', updated_at=unixepoch()
+        WHERE id=(SELECT execution_id FROM downloads WHERE chapter_id=?1)
+        AND status IN ('QUEUED','DOWNLOADING','IMPORTING')
+        AND NOT EXISTS(SELECT 1 FROM downloads d WHERE d.execution_id=acquisition_executions.id
+        AND d.state NOT IN ('staged','failed'))",
+        [chapter],
+    )?;
+    tx.execute("INSERT INTO acquisition_history
+        (chapter_id,manga_id,series,release_name,source_type,backend_type,outcome,release_size,completed_at)
+        SELECT d.chapter_id,c.manga_id,m.title,COALESCE(d.raw_title,c.name),d.source_type,d.backend_type,'staged',?2,unixepoch()
+        FROM downloads d JOIN chapters c ON c.id=d.chapter_id JOIN manga m ON m.id=c.manga_id
+        WHERE d.chapter_id=?1 AND NOT EXISTS(SELECT 1 FROM acquisition_history WHERE chapter_id=?1 AND outcome='staged')",
+        params![chapter,bytes])?;
+    tx.commit()?;
+    Ok(())
+}
+
 fn record(
     conn: &Connection,
     chapter: i64,
@@ -3439,6 +3579,33 @@ mod tests {
             crate::pipeline::publisher::canonical_release_name(&vol_job.title, true, 1.0),
             "Blue Lock v01"
         );
+    }
+
+    #[test]
+    fn staged_archive_is_durable_and_not_owned() {
+        let mut conn = database();
+        add(&mut conn, &[10]).unwrap();
+        conn.execute(
+            "UPDATE downloads SET state='downloading' WHERE chapter_id=10",
+            [],
+        )
+        .unwrap();
+        for _ in 0..2 {
+            stage_archive(&conn, 10, "saved.cbz", 123).unwrap();
+            conn.execute("UPDATE acquisition_history SET outcome='completed', canonical_path='/stage/saved.cbz'", []).unwrap();
+            repair_staging_history(&conn, Path::new("/stage")).unwrap();
+        }
+        assert_eq!(read_queue(&conn).unwrap().queue[0].state, "staged");
+        let counts: (i64, i64, i64) = conn
+            .query_row(
+                "SELECT count(*),count(canonical_path),
+            (SELECT count(*) FROM chapters WHERE download_path IS NOT NULL)
+            FROM acquisition_history WHERE outcome='staged'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(counts, (1, 0, 0));
     }
 
     #[test]

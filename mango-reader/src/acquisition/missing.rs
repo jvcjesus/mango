@@ -513,8 +513,14 @@ pub fn resolve_missing_content_for_title(
         "SELECT d.raw_title, c.name, c.chapter_number, d.retrieval_identity_json, d.published_path
          FROM downloads d
          JOIN chapters c ON c.id = d.chapter_id
-         WHERE c.manga_id = ?1
-           AND d.state IN ('downloading', 'queued', 'pending', 'verifying', 'metadata_wait', 'metadata_review', 'metadata_failed', 'importing', 'needs_review')",
+         WHERE (c.manga_id = ?1 OR c.manga_id IN (
+             SELECT related.id FROM manga base JOIN manga related
+               ON COALESCE(related.catalog_manga_id,related.id)=COALESCE(base.catalog_manga_id,base.id)
+             WHERE base.id=?1
+           ) OR c.manga_id IN
+           (SELECT manga_id FROM series_reconciliations WHERE series_id='manga:'||?1)
+           OR 'manga:'||c.manga_id IN (SELECT series_id FROM series_reconciliations WHERE manga_id=?1))
+           AND (d.state!='failed' OR d.retrieved_path IS NOT NULL OR d.published_path IS NOT NULL)",
     ) {
         if let Ok(rows) = stmt.query_map([manga_id], |r| {
             Ok((
@@ -525,21 +531,9 @@ pub fn resolve_missing_content_for_title(
                 r.get::<_, Option<String>>(4)?,
             ))
         }) {
-            for (raw, name, num, identity_json, pub_path) in rows.flatten() {
-                // If already published, it is owned/published, not just acquiring
-                if pub_path.is_some() {
-                    let vol_opt = crate::release::parse_volume(&name)
-                        .or_else(|| pub_path.as_deref().and_then(crate::release::parse_volume))
-                        .or_else(|| raw.as_deref().and_then(crate::release::parse_volume));
-                    if let Some(v) = vol_opt {
-                        if !owned_vols.iter().any(|(ov, _)| (*ov - v).abs() < 0.001) {
-                            owned_vols.push((v, None));
-                        }
-                    } else if num >= 0.0 && !owned_chaps.iter().any(|oc| (*oc - num).abs() < 0.001) {
-                        owned_chaps.push(num);
-                    }
-                    continue;
-                }
+            for (raw, name, num, identity_json, _pub_path) in rows.flatten() {
+                // Publication still awaiting verification remains in flight. Ownership
+                // comes from the independent inventory checks above.
                 let parsed_unit = identity_json
                     .as_deref()
                     .and_then(|s| serde_json::from_str::<super::edition::RetrievalIdentity>(s).ok())

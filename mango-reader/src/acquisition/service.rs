@@ -1226,6 +1226,11 @@ impl AcquisitionService {
         let is_duplicate_download: bool = self
             .db
             .call(move |conn| {
+                if let AcquisitionReleaseUnit::Volume(volume) = &release_unit_check {
+                    if super::approval::active_volume(conn, manga_id, *volume)? {
+                        return Ok(true);
+                    }
+                }
                 // Check matching torrent hash
                 if let Some(ref hash) = info_hash {
                     let exists: bool = conn
@@ -2531,6 +2536,8 @@ impl AcquisitionService {
                 .and_then(|v| v.as_str())
                 .unwrap_or(&cand.title)
                 .to_string();
+            let single_volume = matches!(requested_unit, AcquisitionReleaseUnit::Volume(_))
+                && cand.provider_metadata["inspectPayload"] != true;
             let mut retrieval_identity = super::edition::RetrievalIdentity::new(
                 &exec.title,
                 &raw_t,
@@ -2574,6 +2581,9 @@ impl AcquisitionService {
                 .map(ToString::to_string);
 
             let chapter_id: i64 = self.db.call(move |conn| {
+                if single_volume && super::approval::active_volume(conn, manga_id, first_vol)? {
+                    return Err(AppError::bad_request("This volume already has a download. Check Activity before retrying."));
+                }
                 let existing_id: Option<i64> = conn
                     .query_row(
                         "SELECT id FROM chapters WHERE manga_id = ?1 AND url = ?2",
@@ -2726,9 +2736,9 @@ impl AcquisitionService {
                             item.status=ExecutionItemStatus::Completed;
                             crate::acquisition::execution::update_item_status(conn,&item.id,item.status,item.download_job_id,None)?;
                         }
-                        "needs_review" | "importing" => {
-                            item.status=if dl_state == "needs_review" {ExecutionItemStatus::NeedsReview} else {ExecutionItemStatus::Importing};
-                            any_active=true;active_state=if dl_state == "needs_review" {ExecutionStatus::NeedsReview} else {ExecutionStatus::Importing};
+                        "staged" | "needs_review" | "importing" => {
+                            item.status=if dl_state != "importing" {ExecutionItemStatus::NeedsReview} else {ExecutionItemStatus::Importing};
+                            any_active=true;active_state=if dl_state != "importing" {ExecutionStatus::NeedsReview} else {ExecutionStatus::Importing};
                             crate::acquisition::execution::update_item_status(conn,&item.id,item.status,item.download_job_id,None)?;
                         }
                         "downloading" => {

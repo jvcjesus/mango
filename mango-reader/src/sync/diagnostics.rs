@@ -646,6 +646,7 @@ pub struct CandidateInspectionDto {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VolumeCandidateInspectionResult {
+    pub is_active_acquiring: bool,
     pub series_id: String,
     pub volume_number: f64,
     pub target_status: Option<String>,
@@ -740,20 +741,18 @@ pub fn inspect_volume_candidates(
         .unwrap_or_else(|_| "1970-01-01".to_string());
 
     // 2. Check ownership status (Komga / local reconciliation)
-    let is_currently_owned: bool = conn
-        .query_row(
-            "SELECT EXISTS(
-                SELECT 1 FROM series_reconciliations
-                WHERE (series_id = ?1 OR series_id = 'manga:' || ?1) AND owned_volumes_json LIKE '%' || ?2 || '%'
-            )",
-            params![series_id, volume_number],
-            |r| r.get(0),
-        )
-        .unwrap_or(false)
-        || is_volume_owned(conn, 0, series_id, volume_number).unwrap_or(false);
-
-    // Active downloading check
-    let is_active_acquiring: bool = conn
+    let direct_id = series_id
+        .strip_prefix("manga:")
+        .unwrap_or(series_id)
+        .parse::<i64>()
+        .ok();
+    let is_currently_owned =
+        is_volume_owned(conn, direct_id.unwrap_or(0), series_id, volume_number)?;
+    let active_download = match direct_id {
+        Some(id) => crate::acquisition::approval::active_volume(conn, id, volume_number)?,
+        None => false,
+    };
+    let is_active_acquiring: bool = active_download || conn
         .query_row(
             "SELECT EXISTS(
                 SELECT 1 FROM candidate_approvals
@@ -948,6 +947,7 @@ pub fn inspect_volume_candidates(
     let top_candidate = inspected_list.first().cloned();
 
     Ok(VolumeCandidateInspectionResult {
+        is_active_acquiring,
         series_id: series_id.to_string(),
         volume_number,
         target_status,
@@ -969,19 +969,18 @@ pub fn compare_volume_candidates(
     cache_map: Option<&std::collections::HashMap<String, crate::acquisition::torbox::TorBoxCacheStatus>>,
 ) -> Result<crate::acquisition::quality::CandidateComparisonMatrix> {
     // 1. Check ownership status
-    let is_currently_owned: bool = conn
-        .query_row(
-            "SELECT EXISTS(
-                SELECT 1 FROM series_reconciliations
-                WHERE (series_id = ?1 OR series_id = 'manga:' || ?1) AND owned_volumes_json LIKE '%' || ?2 || '%'
-            )",
-            params![series_id, volume_number],
-            |r| r.get(0),
-        )
-        .unwrap_or(false)
-        || is_volume_owned(conn, 0, series_id, volume_number).unwrap_or(false);
-
-    let is_active_acquiring: bool = conn
+    let direct_id = series_id
+        .strip_prefix("manga:")
+        .unwrap_or(series_id)
+        .parse::<i64>()
+        .ok();
+    let is_currently_owned =
+        is_volume_owned(conn, direct_id.unwrap_or(0), series_id, volume_number)?;
+    let active_download = match direct_id {
+        Some(id) => crate::acquisition::approval::active_volume(conn, id, volume_number)?,
+        None => false,
+    };
+    let is_active_acquiring: bool = active_download || conn
         .query_row(
             "SELECT EXISTS(
                 SELECT 1 FROM candidate_approvals
