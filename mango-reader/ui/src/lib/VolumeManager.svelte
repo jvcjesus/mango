@@ -1,9 +1,11 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { session } from './session.svelte';
   import Icon from './Icon.svelte';
   import { toast } from './toast.svelte';
   import {
-    getVolumeManager,
+    get, getVolumeManager,
+    discoverVolumeCandidates,
     planVolumeManagerBatch,
     acquireVolumeManagerBatch,
     getAcquisitionSettings,
@@ -22,6 +24,9 @@
   import LifecycleTimeline from './LifecycleTimeline.svelte';
 
   interface Props {
+    expectedSeries?: string;
+    expectedOwned?: number[];
+    expectedEdition?: string;
     mangaId: number;
     title: string;
     isCatalog?: boolean;
@@ -33,6 +38,7 @@
     mangaId,
     title,
     isCatalog = true,
+    expectedSeries, expectedOwned, expectedEdition,
     onInspectCandidate,
     onAcquireCandidate,
   }: Props = $props();
@@ -41,7 +47,7 @@
   let loading = $state(true);
   let error = $state<string | null>(null);
   let viewMode = $state<'grid' | 'list'>('grid');
-  let filter = $state<'all' | 'missing' | 'candidates' | 'owned' | 'upcoming'>('all');
+  let filter = $state<'all' | 'active' | 'missing' | 'candidates' | 'owned' | 'upcoming'>('all');
   let selectedVolumes = $state<Set<number>>(new Set());
 
   // Volume Details inspection modal state
@@ -57,8 +63,19 @@
     loading = true;
     error = null;
     try {
-      summary = await getVolumeManager(mangaId);
+      const fresh = await getVolumeManager(mangaId);
+      if (expectedSeries && (fresh.komgaSeriesId !== expectedSeries ||
+          fresh.edition.toLowerCase() !== expectedEdition?.toLowerCase() ||
+          fresh.ownedCount !== expectedOwned?.length ||
+          fresh.volumes.some(v => v.isOwned !== expectedOwned?.includes(v.volumeNumber)))) {
+        summary = null;
+        error = 'Komga and the release list disagree. Recheck volumes and edition before downloading.';
+        return;
+      }
+      summary = fresh;
+      selectedVolumes = new Set(fresh.volumes.filter(v => selectable(v) && selectedVolumes.has(v.volumeNumber)).map(v => v.volumeNumber));
     } catch (e: any) {
+      summary = null;
       error = e?.message || 'Failed to load official volume manager';
     } finally {
       loading = false;
@@ -88,13 +105,45 @@
     refresh();
   });
 
+  let searching = $state<number>();
+  const selectable = (v: VolumeManagerEntry) => v.isAuthoritative && !v.isOwned && !v.inProgress &&
+    !v.activeStage && ['missing_released', 'candidate_available'].includes(v.displayStatus);
+  const gaps = $derived(summary?.volumes.filter(selectable) ?? []);
+  const available = $derived(gaps.filter(v => v.candidateCount > 0));
+  const underway = $derived(summary?.volumes.filter(v => !v.isOwned && (v.inProgress || v.displayStatus === 'published')) ?? []);
+  async function releases(volume: number) {
+    const entry = gaps.find(v => v.volumeNumber === volume);
+    if (!entry || searching != null) return;
+    error = null;
+    if (!entry.candidateCount) {
+      searching = volume;
+      try {
+        const result = await discoverVolumeCandidates(mangaId, volume, true);
+        if (result.volumeNumber !== volume || result.seriesId !== summary?.seriesId) {
+          error = 'Release identity changed. Refresh the series before choosing a download.';
+          return;
+        }
+        await refresh();
+        if (!gaps.some(v => v.volumeNumber === volume)) return;
+        if (!result.candidateCount) {
+          error = Object.keys(result.providerErrors ?? {}).length
+            ? 'A source could not be reached. Try searching again later.'
+            : 'No releases found for volume ' + volume + '.';
+          return;
+        }
+      } catch { error = 'Release search failed. Check your providers and try again.'; return; }
+      finally { searching = undefined; }
+    }
+    onInspectCandidate?.(volume);
+  }
+
   const filteredVolumes = $derived.by<VolumeManagerEntry[]>(() => {
     if (!summary?.volumes) return [];
     switch (filter) {
-      case 'missing':
-        return summary.volumes.filter((v) => !v.isOwned && v.displayStatus !== 'unreleased');
+      case 'active': return underway;
+      case 'missing': return gaps;
       case 'candidates':
-        return summary.volumes.filter((v) => v.candidateCount > 0 && !v.isOwned);
+        return available;
       case 'owned':
         return summary.volumes.filter((v) => v.isOwned);
       case 'upcoming':
@@ -106,8 +155,9 @@
 
   const missingSeq = $derived.by(() => {
     if (!summary?.volumes) return null;
-    const owned = summary.volumes.filter((v) => v.isOwned).map((v) => v.volumeNumber);
-    return calculateNextMissingVolume(owned, summary.totalOfficialVolumes);
+    const next = gaps[0];
+    return next ? { nextMissingVolume: next.volumeNumber, isComplete: false,
+      explanation: next.candidateCount ? 'Releases are ready to compare.' : 'Search your configured sources for this volume.' } : null;
   });
 
   function volumeState(vol: VolumeManagerEntry): VolumeCollectionStateInfo {
@@ -128,7 +178,7 @@
     if (!summary?.volumes) return;
     const next = new Set(selectedVolumes);
     for (const v of summary.volumes) {
-      if (!v.isOwned && v.displayStatus !== 'unreleased') {
+      if (selectable(v)) {
         next.add(v.volumeNumber);
       }
     }
@@ -139,7 +189,7 @@
     if (!summary?.volumes) return;
     const next = new Set(selectedVolumes);
     for (const v of summary.volumes) {
-      if (!v.isOwned && v.candidateCount > 0) {
+      if (selectable(v) && v.candidateCount > 0) {
         next.add(v.volumeNumber);
       }
     }
@@ -150,23 +200,29 @@
     selectedVolumes = new Set();
   }
 
+  let batchResults = $state<VolumeManagerBatchAcquireResponse>();
+  let processingOff = $state(false);
   let executingBatch = $state(false);
   let isSimulationMode = $state(true);
 
   async function handleOpenBatchPlan() {
-    if (selectedVolumes.size === 0) return;
+    if (selectedVolumes.size === 0 || planningBatch || executingBatch) return;
     planningBatch = true;
     planError = null;
+    planResponse = null;
+    isSimulationMode = true;
     showPlanModal = true;
     try {
       const vols = Array.from(selectedVolumes).sort((a, b) => a - b);
-      const [volsPlan, acqCfg] = await Promise.all([
+      const [volsPlan, acqCfg, pipeline] = await Promise.all([
         planVolumeManagerBatch(mangaId, {
           selectedVolumes: vols,
           isDryRun: true,
         }),
         getAcquisitionSettings().catch(() => null),
+        session.admin ? get<{enabled: boolean}>('/pipeline/config').catch(() => null) : null,
       ]);
+      processingOff = pipeline?.enabled === false;
       planResponse = volsPlan;
       if (acqCfg) {
         isSimulationMode = acqCfg.operatingMode !== 'normal' || !!acqCfg.autoAcquireDryRun;
@@ -184,16 +240,14 @@
     planError = null;
     try {
       const vols = Array.from(selectedVolumes).sort((a, b) => a - b);
+      const approvals = planResponse.items.filter(item => item.isEligible && item.candidateId && vols.includes(item.volumeNumber));
+      if (!approvals.length) return;
       const res = await acquireVolumeManagerBatch(mangaId, {
-        selectedVolumes: vols,
+        selectedVolumes: approvals.map(item => item.volumeNumber),
+        selections: approvals.map(item => ({volume: item.volumeNumber, candidateId: item.candidateId!})),
+        dryRun: isSimulationMode,
       });
-      if (res.queuedCount > 0) {
-        toast.success(res.message);
-      } else if (res.simulatedCount > 0) {
-        toast.info(res.message);
-      } else {
-        toast.info(res.message);
-      }
+      batchResults = res;
       showPlanModal = false;
       clearSelection();
       await refresh();
@@ -231,17 +285,17 @@
   <div class="vm-header">
     <div class="vm-title-col">
       <div class="vm-title-row">
-        <h2 class="display vm-heading">OFFICIAL VOLUMES</h2>
+        <h2 class="display vm-heading">VOLUMES</h2>
         {#if summary}
           <span class="tag edition-tag" class:warn={!summary.isAuthoritative} title={summary.uncertaintyReason || 'Official Edition'}>
             <Icon name="book" size={14} />
             {summary.edition.toUpperCase()} EDITION
-            {#if !summary.isAuthoritative} · UNCERTAIN AUTHORITY{/if}
+            {#if !summary.isAuthoritative} · CHECK EDITION{/if}
           </span>
         {/if}
       </div>
       <p class="vm-subtext">
-        Primary manga acquisition unit anchored to MangaBaka official volumes and Komga canonical storage.
+        Compare released volumes with Komga. Choose a release or select several volumes to review together.
       </p>
     </div>
 
@@ -299,6 +353,16 @@
     </div>
   </div>
 
+  {#if batchResults}
+    <section aria-label="Download results">
+      <strong role="status">{batchResults.message}</strong>
+      {#each batchResults.results as result}
+        <p>Volume {result.volumeNumber} · {result.message}</p>
+      {/each}
+      <button class="btn pill" onclick={() => batchResults = undefined}>Dismiss</button>
+    </section>
+  {/if}
+  {#if searching != null}<p role="status">Searching sources for volume {searching}…</p>{/if}
   {#if error}
     <div class="vm-alert warn">
       <Icon name="info" size={18} />
@@ -324,16 +388,16 @@
           <strong>{summary.ownedCount}</strong> of {summary.totalOfficialVolumes} Owned in Komga
         </span>
         <span class="stat-pill-item highlight-missing">
-          <strong>{summary.missingReleasedCount}</strong> Missing
+          <strong>{gaps.length}</strong> Missing
         </span>
-        {#if summary.candidateAvailableCount > 0}
+        {#if available.length > 0}
           <span class="stat-pill-item highlight-candidates">
-            <strong>{summary.candidateAvailableCount}</strong> Available Candidates
+            <strong>{available.length}</strong> With releases
           </span>
         {/if}
-        {#if summary.inProgressCount > 0}
+        {#if underway.length > 0}
           <span class="stat-pill-item highlight-active">
-            <strong>{summary.inProgressCount}</strong> Acquiring
+            <strong>{underway.length}</strong> In progress
           </span>
         {/if}
         {#if summary.unreleasedCount > 0}
@@ -357,7 +421,7 @@
         <div class="nmb-actions">
           <button
             class="btn sm spot"
-            onclick={() => onInspectCandidate?.(missingSeq.nextMissingVolume!)}
+            onclick={() => releases(missingSeq.nextMissingVolume!)}
             title={`Search candidates for Volume ${missingSeq.nextMissingVolume}`}
           >
             <Icon name="search" size={14} /> Find Volume {missingSeq.nextMissingVolume}
@@ -377,19 +441,20 @@
         >
           All ({summary.volumes.length})
         </button>
+        <button class="btn pill sm" class:spot={filter === 'active'} onclick={() => filter = 'active'}>In progress ({underway.length})</button>
         <button
           class="btn pill sm"
           class:spot={filter === 'missing'}
           onclick={() => (filter = 'missing')}
         >
-          Missing ({summary.missingReleasedCount})
+          Missing ({gaps.length})
         </button>
         <button
           class="btn pill sm"
           class:spot={filter === 'candidates'}
           onclick={() => (filter = 'candidates')}
         >
-          Candidates ({summary.candidateAvailableCount})
+          Available ({available.length})
         </button>
         <button
           class="btn pill sm"
@@ -415,7 +480,7 @@
           Select Missing
         </button>
         <button class="btn subtle sm" onclick={selectAllWithCandidates} title="Select all missing volumes with verified candidates">
-          Select with Candidates
+          Select available
         </button>
         {#if selectedVolumes.size > 0}
           <button class="btn subtle sm" onclick={clearSelection}>
@@ -423,7 +488,7 @@
           </button>
           <button class="btn spot sm" onclick={handleOpenBatchPlan}>
             <Icon name="check" size={14} />
-            Review Acquisition Plan ({selectedVolumes.size})
+            Review downloads ({selectedVolumes.size})
           </button>
         {/if}
       </div>
@@ -456,9 +521,9 @@
                 <input
                   type="checkbox"
                   checked={isSelected}
-                  disabled={vol.isOwned}
+                  disabled={!selectable(vol)}
                   onclick={(e) => e.stopPropagation()}
-                  onchange={() => !vol.isOwned && toggleVolumeSelection(vol.volumeNumber)}
+                  onchange={() => selectable(vol) && toggleVolumeSelection(vol.volumeNumber)}
                   aria-label={`Select ${vol.label}`}
                   title={vol.isOwned ? 'Volume already owned in Komga' : `Select ${vol.label}`}
                 />
@@ -503,24 +568,24 @@
             </div>
 
             <div class="card-actions" onclick={(e) => e.stopPropagation()}>
-              {#if !vol.isOwned && vol.candidateCount > 0}
+              {#if selectable(vol) && vol.candidateCount > 0}
                 <button
                   class="btn sm spot cand-btn"
-                  onclick={() => onInspectCandidate?.(vol.volumeNumber)}
+                  onclick={() => releases(vol.volumeNumber)}
                   title="Inspect and compare discovered candidates"
                 >
                   <Icon name="search" size={13} />
                   {vol.candidateCount} {vol.candidateCount === 1 ? 'Candidate' : 'Candidates'}
                 </button>
-              {:else if !vol.isOwned}
+              {:else if selectable(vol)}
                 <button
                   class="btn sm subtle cand-btn"
-                  onclick={() => onInspectCandidate?.(vol.volumeNumber)}
+                  onclick={() => releases(vol.volumeNumber)}
                   title="Search for candidates"
                 >
                   <Icon name="search" size={13} /> Find
                 </button>
-              {:else}
+              {:else if vol.isOwned}
                 <span class="owned-verified-check" title="Verified in Komga canonical storage">
                   <Icon name="check" size={13} /> In Library
                 </span>
@@ -576,8 +641,8 @@
                   <input
                     type="checkbox"
                     checked={isSelected}
-                    disabled={vol.isOwned}
-                    onchange={() => !vol.isOwned && toggleVolumeSelection(vol.volumeNumber)}
+                    disabled={!selectable(vol)}
+                    onchange={() => selectable(vol) && toggleVolumeSelection(vol.volumeNumber)}
                     aria-label={`Select ${vol.label}`}
                     title={vol.isOwned ? 'Volume already owned in Komga' : `Select ${vol.label}`}
                   />
@@ -630,13 +695,13 @@
                 </td>
                 <td class="td-actions">
                   <div class="row-actions">
-                    {#if !vol.isOwned}
+                    {#if selectable(vol)}
                       <button
                         class="btn sm pill"
-                        onclick={() => onInspectCandidate?.(vol.volumeNumber)}
+                        onclick={() => releases(vol.volumeNumber)}
                         title="Inspect candidates for this volume"
                       >
-                        <Icon name="search" size={14} /> Inspect
+                        <Icon name="search" size={14} /> Releases
                       </button>
                     {/if}
                     <button
@@ -800,7 +865,7 @@
 
       <div class="modal-footer">
         <div class="modal-buttons-left">
-          {#if !inspectingVolume.isOwned}
+          {#if selectable(inspectingVolume)}
             <button
               class="btn subtle"
               onclick={() => toggleVolumeSelection(inspectingVolume!.volumeNumber)}
@@ -811,13 +876,13 @@
           {/if}
         </div>
         <div class="modal-buttons">
-          {#if !inspectingVolume.isOwned}
+          {#if selectable(inspectingVolume)}
             <button
               class="btn spot"
               onclick={() => {
                 const volNum = inspectingVolume!.volumeNumber;
                 inspectingVolume = null;
-                onInspectCandidate?.(volNum);
+                void releases(volNum);
               }}
             >
               <Icon name="search" size={14} />
@@ -837,16 +902,16 @@
 {#if showPlanModal}
   <!-- svelte-ignore a11y_click_events_have_key_events -->
   <!-- svelte-ignore a11y_no_static_element_interactions -->
-  <div class="modal-backdrop" onclick={() => (showPlanModal = false)}>
+  <div class="modal-backdrop" onclick={() => { if (!executingBatch) showPlanModal = false; }}>
     <!-- svelte-ignore a11y_click_events_have_key_events -->
     <!-- svelte-ignore a11y_no_static_element_interactions -->
     <div class="modal-card plan-modal" onclick={(e) => e.stopPropagation()}>
       <div class="modal-header">
         <div>
-          <h3 class="display">BATCH ACQUISITION PLAN</h3>
-          <p class="modal-subtitle">Review-first acquisition preview for {selectedVolumes.size} selected volume(s)</p>
+          <h3 class="display">Review downloads</h3>
+          <p class="modal-subtitle">{title} · {selectedVolumes.size} selected</p>
         </div>
-        <button class="btn icon subtle" onclick={() => (showPlanModal = false)}>
+        <button aria-label="Close preview" class="btn icon subtle" onclick={() => { if (!executingBatch) showPlanModal = false; }}>
           <Icon name="close" size={18} />
         </button>
       </div>
@@ -860,7 +925,7 @@
         {:else}
           <div class="dry-run-banner" style="background: rgba(46, 204, 113, 0.1); border-color: rgba(46, 204, 113, 0.4); color: #2ecc71;">
             <Icon name="download" size={16} />
-            <span>ONE-CLICK BATCH DOWNLOAD: Eligible releases will be queued into downloads. Owned volumes are protected.</span>
+            <span>{processingOff ? 'Publication is off. Downloads will wait in Mango for processing.' : 'Only the eligible releases shown below will be queued.'}</span>
           </div>
         {/if}
 
@@ -944,10 +1009,10 @@
 
       <div class="modal-footer">
         <span class="subtext">
-          {isSimulationMode ? 'Simulation Mode' : 'Normal Execution Mode'} · {planResponse?.eligibleCount ?? 0} ready to acquire
+          {isSimulationMode ? 'Simulation' : 'Downloads enabled'} · {planResponse?.eligibleCount ?? 0} ready to acquire
         </span>
         <div class="modal-buttons">
-          <button class="btn subtle" onclick={() => (showPlanModal = false)} disabled={executingBatch}>
+          <button class="btn subtle" onclick={() => { if (!executingBatch) showPlanModal = false; }} disabled={executingBatch}>
             Close
           </button>
           <button
@@ -980,6 +1045,7 @@
   }
 
   .vm-header {
+    flex-wrap: wrap;
     display: flex;
     justify-content: space-between;
     align-items: flex-start;
@@ -1015,17 +1081,21 @@
   }
 
   .vm-header-actions {
+    flex-wrap: wrap;
+    max-width: 100%;
     display: flex;
     align-items: center;
     gap: 0.5rem;
   }
 
   .automation-policy-control {
+    max-width: 100%;
     display: inline-flex;
     align-items: center;
   }
 
   .automation-select {
+    max-width: 100%;
     padding: 0.28rem 0.6rem;
     font-size: 0.78rem;
     font-weight: 600;
@@ -1049,6 +1119,7 @@
   }
 
   .view-toggle {
+    flex-shrink: 0;
     display: inline-flex;
     border: 2px solid var(--ink);
     overflow: hidden;
@@ -1919,5 +1990,15 @@
   .modal-buttons {
     display: flex;
     gap: 0.5rem;
+  }
+  .vm-stats-summary, .stats-summary-left, .next-missing-banner, .nmb-content { display: flex; gap: .6rem; flex-wrap: wrap; align-items: center; }
+  .next-missing-banner { margin: 1rem 0; padding: .8rem; background: var(--surface-2); border: 1px solid var(--line); justify-content: space-between; }
+  .nmb-content { flex-direction: column; align-items: flex-start; font-size: .87rem; }
+  .nmb-title { display: block; font-size: 1.1rem; }
+  .stat-pill-item { padding: .4rem .55rem; background: var(--surface-2); font-size: .85rem; }
+  @media (max-width: 700px) {
+    .volume-manager { padding: .65rem; margin-top: .75rem; overflow-wrap: anywhere; }
+    .vm-header-actions { width: 100%; }
+    .vm-header-actions .btn, .selection-tools .btn { white-space: normal; }
   }
 </style>

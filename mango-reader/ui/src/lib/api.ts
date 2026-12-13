@@ -2470,6 +2470,7 @@ export interface CandidateInspectionDto {
 }
 
 export interface VolumeCandidateInspectionResult {
+  isActiveAcquiring?: boolean;
   seriesId: string;
   volumeNumber: number;
   targetStatus?: string | null;
@@ -3203,6 +3204,7 @@ export const planVolumeManagerBatch = (mangaId: number, payload: VolumeManagerBa
   send<VolumeManagerBatchPlanResponse>('POST', `/manga/${mangaId}/volumes-manager/plan`, payload);
 
 export interface VolumeManagerBatchAcquireRequest {
+  selections: { volume: number; candidateId: string }[];
   selectedVolumes: number[];
   dryRun?: boolean;
 }

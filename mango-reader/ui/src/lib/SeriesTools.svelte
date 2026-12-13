@@ -1,4 +1,6 @@
 <script lang="ts">
+  import VolumeManager from './VolumeManager.svelte';
+  import CandidateInspectorModal from './CandidateInspectorModal.svelte';
   import Settings from "../routes/Settings.svelte";
   import ToolLink from './ToolLink.svelte';
   import { onMount } from 'svelte';
@@ -16,6 +18,8 @@
 
   const providers = ['anilist', 'mangabaka'] as const;
   const label = (p: SyncTarget) => p === 'anilist' ? 'AniList' : 'MangaBaka';
+  let inspecting = $state<number>();
+  let manager = $state<VolumeManager>();
   let tab = $state('Books');
   onMount(() => { void loadBooks(); });
   let books = $state<IndexedBook[]>([]);
@@ -81,7 +85,7 @@
 
 <div class="series-tools">
   <div class="switches">
-    {#each ['Books', 'Trackers', ...(row.language === 'English' && row.libraryId ? ['Metadata', 'Book names'] : [])] as name}
+    {#each ['Books', ...(row.check?.mangaId && row.language === 'English' && !row.conflict ? ['Volumes'] : []), 'Trackers', ...(row.language === 'English' && row.libraryId ? ['Metadata', 'Book names'] : [])] as name}
       <button class="btn pill" class:spot={tab === name} aria-pressed={tab === name}
         onclick={() => { tab = name; if (tab === 'Books' && !books.length) void loadBooks(); }}>{name}</button>
     {/each}
@@ -107,7 +111,8 @@
       </ol>
       <div class="switches">
         {#if row.check?.mangaId}<button class="btn" disabled={checking} onclick={recheck}>Recheck volumes</button>{/if}
-        {#if ready}<button class="btn spot" disabled={planning} onclick={planGaps}>{planning ? 'Checking sources…' : 'Preview missing volumes'}</button>
+        {#if ready}<button class="btn spot" onclick={() => tab = 'Volumes'}>Find missing volumes</button>
+        <button class="btn" disabled={planning} onclick={planGaps}>{planning ? 'Checking sources…' : 'Preview a plan'}</button>
         {:else if row.check?.missingVolumes?.length}<p>Verify the edition, tracker match and volume numbers before planning.</p>{/if}
       </div>
       {#if planProblem}<p role="alert">{planProblem}</p>{/if}
@@ -116,8 +121,21 @@
         {#each plan.selectedItems as item}
           <p><strong>{item.candidate.title}</strong> · {item.candidate.provider} · Volumes {item.unitsCovered.join(', ')}</p>
         {/each}
-        <a href="#/title/{row.check?.mangaId}">Review sources and acquisition options</a>
+        <button class="btn" onclick={() => tab = 'Volumes'}>Choose volumes and releases</button>
       {/if}
+    {/if}
+  {:else if tab === 'Volumes' && row.check?.mangaId}
+    {#if ready}
+      <VolumeManager bind:this={manager} mangaId={row.check.mangaId} title={row.title}
+        expectedSeries={row.id} expectedOwned={row.check.ownedVolumes} expectedEdition={row.check.edition}
+        onInspectCandidate={(volume) => inspecting = volume} />
+      {#if inspecting != null}
+        <CandidateInspectorModal open mangaId={row.check.mangaId} title={row.title} volume={inspecting}
+          onClose={() => { inspecting = undefined; void manager?.refresh(); }} />
+      {/if}
+    {:else}
+      <p>{loading ? 'Reading Komga inventory…' : 'To search for releases, verify the edition, tracker match and Komga volume numbers.'}</p>
+      <button class="btn" disabled={checking} onclick={recheck}>Recheck volumes</button>
     {/if}
   {:else if tab === 'Trackers'}
     {#if mappings}
@@ -159,6 +177,5 @@
   li { padding: .65rem 0; border-bottom: 1px solid var(--line); }
   li span, li b { display: block; font-size: .87rem; margin-top: .2rem; }
   span, p { color: var(--muted); }
-  a { text-decoration: underline; }
   input:not([type=checkbox]) { color: var(--ink); background: var(--surface); border: 1px solid var(--line); padding: .55rem; max-width: 100%; }
 </style>

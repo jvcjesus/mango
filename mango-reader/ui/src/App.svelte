@@ -47,7 +47,7 @@
   const panel = $derived.by(() => {
     const key = route.query.get('tool');
     if (!session.signedIn || !session.admin || !context || !key ||
-      !['komga', 'trackers', 'notifications', 'storage', 'maintenance', 'matches', 'diagnostics', 'automation', 'providers'].includes(key)) return null;
+      !['komga', 'trackers', 'notifications', 'storage', 'publication', 'maintenance', 'matches', 'diagnostics', 'automation', 'providers'].includes(key)) return null;
     return settingFor(key, session.admin);
   });
 

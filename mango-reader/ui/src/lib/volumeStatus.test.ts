@@ -113,7 +113,7 @@ describe('Normalized Volume Presentation Model', () => {
     expect(pres.physicalLabel).toBe('Validating archive integrity');
   });
 
-  it('Case E: Canonical CBZ published + waiting for Komga -> In library / Waiting for Komga', () => {
+  it('Case E: Canonical CBZ published + waiting for Komga -> Published / Waiting for Komga', () => {
     const verifyingItem: Queued = {
       chapterId: 104,
       chapterName: 'Volume 8',
@@ -137,7 +137,7 @@ describe('Normalized Volume Presentation Model', () => {
 
     expect(pres.status).toBe('waiting_for_komga');
     expect(pres.statusLabel).toBe('Waiting for Komga');
-    expect(pres.physicalState).toBe('in_library');
+    expect(pres.physicalState).toBe('published');
     expect(pres.metadataState).toBe('waiting_for_komga');
     expect(pres.canRetryKomga).toBe(true);
   });
@@ -1102,4 +1102,21 @@ describe('Normalized Volume Presentation Model', () => {
     expect(summary.statusExplanation).toBe('8 / 8 released volumes owned · Up to date');
     expect(summary.libraryState?.acquisitionMarket).toBe('en');
   });
+});
+
+it('keeps a staged archive out of owned and downloadable volumes', () => {
+  const staged = { chapterId: 18483, stage: 'staged', state: 'staged' } as Queued;
+  const result = resolveVolumePresentation({ volume: 8, queuedItems: [staged], isMissingReported: true });
+  expect(result.physicalState).toBe('staged');
+  expect(result.canAcquire).toBe(false);
+  expect(result.statusLabel).toBe('Awaiting processing');
+  expect(result.chapterId).toBe(staged.chapterId);
+});
+
+it('does not count unverified publication as Komga ownership', () => {
+  const job = {chapterId: 9, state: 'verifying', publishedPath: 'book.cbz'} as Queued;
+  const result = resolveVolumePresentation({volume: 9, queuedItems: [job]});
+  expect(result.physicalState).toBe('published');
+  expect(result.status).toBe('waiting_for_komga');
+  expect(result.canAcquire).toBe(false);
 });

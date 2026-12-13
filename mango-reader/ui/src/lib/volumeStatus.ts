@@ -23,6 +23,7 @@ export type NormalizedStatus =
 
 export type PhysicalState =
   | 'in_library'
+  | 'published'
   | 'downloading'
   | 'retrieving'
   | 'processing'
@@ -229,7 +230,7 @@ export function resolveVolumePresentation(input: VolumeDataInputs): VolumePresen
         'Metadata enrichment failed';
       canRetryMetadata = true;
       canRetryKomga = queuedItems.some((q) => q.canRetryKomga);
-    } else if (isWaitingForKomga) {
+    } else if (isWaitingForKomga || (!isOwnedInKomga && !isMetadataUpdating)) {
       status = 'waiting_for_komga';
       statusLabel = 'Waiting for Komga';
       badgeVariant = 'active';
@@ -273,8 +274,8 @@ export function resolveVolumePresentation(input: VolumeDataInputs): VolumePresen
       status,
       statusLabel,
       badgeVariant,
-      physicalState: 'in_library',
-      physicalLabel: 'In canonical library',
+      physicalState: isOwnedInKomga ? 'in_library' : 'published',
+      physicalLabel: isOwnedInKomga ? 'In canonical library' : 'Published · Awaiting Komga verification',
       metadataState,
       metadataLabel,
       progressPercent: null,
@@ -298,6 +299,17 @@ export function resolveVolumePresentation(input: VolumeDataInputs): VolumePresen
   }
 
   // 3. Unowned Branch: Inspection, Processing, Acquiring, Queued, or Missing
+  const staged = queuedItems.find(q => q.state === 'staged');
+  if (staged) {
+    return {
+      volume, label, status: 'attention', statusLabel: 'Awaiting processing', badgeVariant: 'attention',
+      physicalState: 'staged', physicalLabel: 'Archive downloaded', metadataState: 'pending',
+      metadataLabel: 'Resume processing in Downloads', progressPercent: null,
+      canRetryMetadata: false, canRetryKomga: false, canRetryDownload: false, canReview: false,
+      canAcquire: false, chapterId: staged.chapterId,
+    };
+  }
+
   const reviewCandidate = importCandidates.find((c) => c.state === 'needs_review');
   if (reviewCandidate) {
     return {
@@ -859,7 +871,7 @@ export function resolveVolumeCollectionState(
   if (entry.activeStage === 'staged') {
     return {
       state: 'staged',
-      label: 'Staged',
+      label: 'Awaiting processing',
       badgeClass: 'state-staged',
       isOwned: false,
       canInspect: false,

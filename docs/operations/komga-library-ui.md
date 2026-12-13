@@ -30,7 +30,7 @@ Manage loads the series from Komga on demand. Both thumbnails and book lists req
 
 The Trackers panel displays saved mappings and asks for confirmation before changing a local match. Progress previews in Lists show the proposed progress by tracker. A manual mapping influences future synchronization. It does not push progress immediately.
 
-For English series, Manage opens Books, Trackers, Metadata and Book names in Library. Metadata and Book names reuse the maintenance forms with the current series ID. Preview changes once and select individual books. Library-wide journals and rollback remain in Settings under Maintenance. Changing scope clears old selections and ignores stale results. The single-series path also scopes naming audits. Existing confirmation, backup, validation and rollback rules apply. Never enable live changes on TEST.
+For English series, Manage opens Books, Volumes for eligible series, Trackers, Metadata and Book names in Library. Metadata and Book names reuse the maintenance forms with the current series ID. Preview changes once and select individual books. Library-wide journals and rollback remain in Settings under Maintenance. Changing scope clears old selections and ignores stale results. The single-series path also scopes naming audits. Existing confirmation, backup, validation and rollback rules apply. Never enable live changes on TEST.
 
 The missing-volume preview uses the existing ID-based dry run only when saved volumes agree with classified Komga books. It rejects ambiguous ownership, repeated numbers and conflicting links. Check sources and approve acquisitions separately. No catalog import or book lookup queues a download.
 
@@ -45,3 +45,5 @@ Use Library for Komga inventory, Lists for tracked titles, Discover for sources 
 The Settings index groups controls by task and assigns each group member a distinct URL. The old pipeline URL opens publication settings. Each page requests its own data, avoiding an integrity audit on unrelated visits. Provider and automation saves send separate acquisition patches. Komga, publication and metadata retain the server's full configuration contract.
 
 For acceptance, filter Library, manage one English series, open sync history and dismiss it. Verify the filter and title are intact. Check each preview against that series and confirm no books start selected. Use desktop search and the phone section picker to switch between Komga and Metadata. Do not apply corrections or initiate tracker writes during acceptance.
+
+See [Acquisition recovery and acceptance](acquisition-recovery.md) for release selection, staging and verification.

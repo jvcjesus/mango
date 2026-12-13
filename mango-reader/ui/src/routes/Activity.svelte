@@ -175,7 +175,8 @@
     reviewActionBusy = true;
     try {
       const res = await approveReviewQueueItem(id);
-      toast.success(res.message || res.status);
+      if (res.status === 'queued') toast.success(res.message || 'Download queued');
+      else toast.info(res.message || res.status);
       await loadReviewQueue();
     } catch (e) {
       toast.error(message(e));
@@ -1248,6 +1249,7 @@
   }
 
   .activity-tabs {
+    flex-wrap: wrap;
     display: flex;
     gap: 0.5rem;
     overflow-x: auto;

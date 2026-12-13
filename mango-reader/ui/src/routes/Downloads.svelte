@@ -219,6 +219,7 @@
   const attentionQueue = $derived(
     queue.filter(
       (q) =>
+        q.state === 'staged' ||
         q.state === 'failed' ||
         q.isStalled ||
         q.state === 'metadata_failed' ||
@@ -238,7 +239,7 @@
       (q) =>
         q.state !== 'completed' &&
         q.stage !== 'complete' &&
-        q.publishedPath == null &&
+
         !attentionQueue.includes(q)
     )
   );
@@ -250,7 +251,7 @@
   const completedQueue = $derived(
     queue.filter(
       (q) =>
-        (q.state === 'completed' || q.stage === 'complete' || (q.publishedPath != null && (q.metadataHandoff == null || q.metadataHandoff.state === 'succeeded'))) &&
+        (q.state === 'completed' || q.stage === 'complete') &&
         !attentionQueue.includes(q)
     )
   );
@@ -301,13 +302,17 @@
     };
   });
 
+  let pollRunning = false;
   async function load(isBackground = false) {
+    if (isBackground && (pollRunning || document.hidden)) return;
+    pollRunning = true;
     try {
-      const [freshQueue, freshEvents] = await Promise.all([
+      const [freshQueue, freshEvents, freshImports] = await Promise.all([
         get<Queue>('/downloads'),
-        get<PipelineEvent[]>('/pipeline/events').catch(() => []),
+        get<PipelineEvent[]>('/pipeline/events').catch(() => events),
+        get<ImportBook[]>('/imports').catch(() => importBooks),
       ]);
-      importBooks = await get<ImportBook[]>('/imports').catch(() => []);
+      importBooks = freshImports;
       data = freshQueue;
       events = freshEvents;
       if (!isBackground) error = null;
@@ -315,6 +320,7 @@
       if (!isBackground || !data) error = message(e);
     }
     loading = false;
+    pollRunning = false;
   }
   load();
 
@@ -375,7 +381,7 @@
   async function clear() {
     const ok = await confirm({
       title: 'Clear Download Queue?',
-      message: 'All chapters currently waiting or downloading will be canceled and removed.',
+      message: 'Waiting and downloading chapters will be canceled. Archives awaiting processing stay in the queue.',
       confirmText: 'Clear queue',
       danger: true,
     });
@@ -463,6 +469,7 @@
   }
 
   function describe(entry: Queued): string {
+    if (entry.state === 'staged') return [entry.backendType, entry.bytesDownloaded ? formatBytes(entry.bytesDownloaded) : '', 'Downloaded. Resume after enabling publication. Komga has not verified this file.'].filter(Boolean).join(' · ');
     if (entry.metadataHandoff) return entry.metadataHandoff.message;
     if (entry.statusMessage) return entry.statusMessage;
     if (entry.isStalled) return 'Transfer stalled — waiting for progress';
@@ -527,6 +534,7 @@
       case 'torbox_stalled': return 'TorBox Stalled';
       case 'torbox_selecting': return 'TorBox Select';
       case 'torbox_retrieving': return 'Retrieving';
+      case 'staged': return 'Awaiting processing';
       case 'downloading': return 'Downloading';
       case 'identifying': return 'Identifying';
       case 'metadata': return 'Metadata';
@@ -571,7 +579,7 @@
           role="tab"
           aria-selected={activeTab === 'queue'}
         >
-          <Icon name="download" size={14} /> Active Queue
+          <Icon name="download" size={14} /> Queue
         </button>
         <button
           class="pill"
@@ -583,7 +591,7 @@
           role="tab"
           aria-selected={activeTab === 'backlog'}
         >
-          <Icon name="list" size={14} /> Backlog Jobs
+          <Icon name="list" size={14} /> Backlog
         </button>
         <button
           class="pill"
@@ -595,7 +603,7 @@
           role="tab"
           aria-selected={activeTab === 'receipts'}
         >
-          <Icon name="check" size={14} /> Publication Receipts
+          <Icon name="check" size={14} /> Publications
         </button>
         <button
           class="pill"
@@ -607,7 +615,7 @@
           role="tab"
           aria-selected={activeTab === 'health'}
         >
-          <Icon name="sliders" size={14} /> Operations Health
+          <Icon name="sliders" size={14} /> Health
         </button>
       </div>
     </div>
@@ -761,6 +769,10 @@
                   >
                     <Icon name="refresh" size={14} /> Retry Komga
                   </button>
+                {/if}
+                {#if entry.state === 'staged'}
+                  <button class="btn pill" disabled={busyItems[entry.chapterId]} onclick={() => act('POST', `/downloads/${entry.chapterId}/retry`)}>Resume processing</button>
+                  {#if session.admin}<ToolLink class="btn pill" tool="publication">Publication settings</ToolLink>{/if}
                 {/if}
                 {#if entry.state === 'failed'}
                   <button
@@ -1964,6 +1976,8 @@
   }
 
   .head-left {
+    min-width: 0;
+    max-width: 100%;
     display: flex;
     align-items: center;
     gap: 16px;
@@ -1971,17 +1985,19 @@
   }
 
   .view-switcher {
+    flex-wrap: wrap;
     display: flex;
     align-items: center;
     gap: 6px;
   }
 
   .pill-group {
+    max-width: 100%;
     display: flex;
     gap: 4px;
     background: var(--shade);
     padding: 3px;
-    border-radius: 9999px;
+    border-radius: 12px;
   }
 
   .pill {

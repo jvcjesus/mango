@@ -15,7 +15,8 @@
   } from './api';
   import Icon from './Icon.svelte';
   import Notice from './Notice.svelte';
-  import { toast } from './toast.svelte';
+  import { session } from './session.svelte';
+  import { get, discoverVolumeCandidates } from './api';
   import { formatBytes } from './util';
 
   let {
@@ -33,6 +34,21 @@
   } = $props();
 
   let loading = $state(false);
+  let processingOff = $state(false);
+  let searching = $state(false);
+
+  async function searchAgain() {
+    if (searching || submittingExecution) return;
+    searching = true;
+    try {
+      await discoverVolumeCandidates(mangaId, volume, true);
+      selectedCandidate = null;
+      comparisonData = null;
+      clearReviewState();
+      await load();
+    } catch { executionError = 'Release search failed. Check the provider and retry.'; }
+    finally { searching = false; }
+  }
   let error = $state<string | null>(null);
   let data = $state<VolumeCandidateInspectionResult | null>(null);
 
@@ -134,18 +150,9 @@
         dryRun: isSimulationMode,
       });
       executionResult = res;
-      if (res.status === 'queued') {
-        toast.success(`Download queued for Volume ${volume}`);
-      } else if (res.status === 'simulated' || res.status === 'dry_run_preview') {
-        toast.info(res.message);
-      } else if (res.alreadyOwned) {
-        toast.info(`Volume ${volume} is already owned in Komga library`);
-      } else if (res.alreadyAcquiring) {
-        toast.info(`Volume ${volume} is already being acquired`);
-      }
     } catch (e) {
       executionError = message(e);
-      toast.error(executionError);
+
     } finally {
       submittingExecution = false;
     }
@@ -166,11 +173,14 @@
     loading = true;
     error = null;
     try {
-      const [candData, acqCfg] = await Promise.all([
+      const [candData, acqCfg, pipeline] = await Promise.all([
         inspectVolumeCandidates(mangaId, volume),
         getAcquisitionSettings().catch(() => null),
+        session.admin ? get<{enabled: boolean}>('/pipeline/config').catch(() => null) : null,
       ]);
+      processingOff = pipeline?.enabled === false;
       data = candData;
+      isSimulationMode = true;
       if (acqCfg) {
         isSimulationMode = acqCfg.operatingMode !== 'normal' || !!acqCfg.autoAcquireDryRun;
       }
@@ -201,10 +211,8 @@
 
   $effect(() => {
     if (open) {
-      load();
-      if (viewMode === 'compare') {
-        loadComparison();
-      }
+      // Changing the view must never reset the chosen release to the top result.
+      void load();
     } else {
       data = null;
       comparisonData = null;
@@ -221,14 +229,14 @@
 {#if open}
   <!-- svelte-ignore a11y_click_events_have_key_events -->
   <!-- svelte-ignore a11y_no_static_element_interactions -->
-  <div class="modal-backdrop" onclick={onClose}>
+  <div class="modal-backdrop" onclick={() => !submittingExecution && onClose()}>
     <div class="modal-card inspect-modal" onclick={(e) => e.stopPropagation()}>
       <div class="modal-head">
         <div class="head-title">
           <Icon name="search" size={20} />
           <h2>
             {#if viewMode === 'dialog'}
-              Acquire Volume {volume}
+              Download volume {volume}
             {:else if viewMode === 'list'}
               Select Release — Volume {volume}
             {:else}
@@ -284,6 +292,9 @@
         {:else if data}
           {#if viewMode === 'dialog'}
             <div class="compact-acquisition-dialog">
+              {#if processingOff && !isSimulationMode}
+                <p class="simulation-banner">Publication is off. Your download will stay in Mango until you resume processing.</p>
+              {/if}
               {#if isSimulationMode}
                 <div class="simulation-banner">
                   <Icon name="info" size={18} />
@@ -298,7 +309,7 @@
                 <div class="result-banner" class:success={executionResult.status === 'queued'} class:sim={executionResult.status === 'simulated' || executionResult.status === 'dry_run_preview'}>
                   <Icon name="check" size={20} />
                   <div>
-                    <strong>{executionResult.status === 'queued' ? 'Acquisition Queued' : 'Download Simulated'}</strong>
+                    <strong>{executionResult.alreadyOwned ? 'Already in library' : executionResult.alreadyAcquiring ? 'Already in progress' : executionResult.status === 'queued' ? 'Download queued' : 'Download preview'}</strong>
                     <p>{executionResult.message}</p>
                   </div>
                 </div>
@@ -307,13 +318,15 @@
               {#if executionError}
                 <div class="error-banner">
                   <Notice error={executionError} />
+                  <button class="btn" disabled={searching} onclick={searchAgain}>Search again</button>
                 </div>
               {/if}
 
               {#if !selectedCandidate}
                 <div class="empty-candidates">
                   <Icon name="search" size={32} />
-                  <p>No candidates have been discovered for Volume {volume}.</p>
+                  <p>No releases found for volume {volume}.</p>
+                  <button class="btn" disabled={searching} onclick={searchAgain}>{searching ? 'Searching…' : 'Find releases'}</button>
                 </div>
               {:else}
                 <div class="release-card">
@@ -416,7 +429,9 @@
 
                 <!-- Dialog Actions -->
                 <div class="dialog-actions-bar">
-                  {#if data.isCurrentlyOwned}
+                  {#if data.isActiveAcquiring || executionResult?.alreadyAcquiring || executionResult?.status === 'queued'}
+                    <a class="btn" href="#/downloads">View download</a>
+                  {:else if data.isCurrentlyOwned || executionResult?.alreadyOwned}
                     <button class="btn disabled" disabled title="This volume is already verified and owned in your Komga permanent library">
                       <Icon name="check" size={16} />
                       <span>Already Owned in Komga</span>
@@ -424,7 +439,7 @@
                   {:else}
                     <button
                       class="btn primary download-main-btn"
-                      disabled={submittingExecution}
+                      disabled={submittingExecution || searching}
                       onclick={() => confirmAcquisitionAction(selectedCandidate!)}
                     >
                       {#if submittingExecution}
@@ -505,7 +520,8 @@
               {#if data.candidates.length === 0}
                 <div class="empty-candidates">
                   <Icon name="search" size={32} />
-                  <p>No candidates have been discovered for Volume {volume}.</p>
+                  <p>No releases found for volume {volume}.</p>
+                  <button class="btn" disabled={searching} onclick={searchAgain}>{searching ? 'Searching…' : 'Find releases'}</button>
                 </div>
               {:else}
                 <div class="candidates-inspect-list">
