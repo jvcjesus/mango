@@ -17,6 +17,23 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+/// Failed providers have not disproved their earlier results. Preserve those
+/// exact references for open reviews, without promoting them to fresh matches.
+fn prune_refreshed_providers(
+    conn: &Connection,
+    series: &str,
+    volume: f64,
+    errors: &HashMap<String, String>,
+) -> Result<()> {
+    conn.execute(
+        "DELETE FROM discovered_release_candidates
+         WHERE series_id = ?1 AND ABS(volume_number - ?2) < 0.001
+           AND provider NOT IN (SELECT key FROM json_each(?3))",
+        params![series, volume, serde_json::to_string(errors)?],
+    )?;
+    Ok(())
+}
+
 /// Result of release discovery for a single logical volume.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -78,12 +95,13 @@ pub fn get_volume_discovery(
                     confidence, confidence_reason, language, edition, format, resolution, publisher, ranking_breakdown_json
              FROM discovered_release_candidates
              WHERE series_id = ?1 AND ABS(volume_number - ?2) < 0.001
+               AND (discovered_at >= ?3 OR provider NOT IN (SELECT key FROM json_each(?4)))
              ORDER BY score DESC",
         )
         .map_err(|e| AppError::internal(format!("Failed to prepare candidates query: {e}")))?;
 
     let candidates: Vec<ReleaseCandidate> = stmt
-        .query_map(params![series_id, volume_number], |r| {
+        .query_map(params![series_id, volume_number, last_discovered_at, serde_json::to_string(&provider_errors)?], |r| {
             let match_str: String = r.get(5)?;
             let rb_json: Option<String> = r.get(25)?;
             let ranking_breakdown = rb_json.and_then(|j| serde_json::from_str(&j).ok());
@@ -531,12 +549,9 @@ pub async fn discover_for_volume_with_opts(
     let mb_id = reconciliation.mangabaka_id;
 
     db.call(move |conn| {
-        // Delete previous candidates for this volume
-        conn.execute(
-            "DELETE FROM discovered_release_candidates
-             WHERE series_id = ?1 AND ABS(volume_number - ?2) < 0.001",
-            params![s_id_save, volume_number],
-        )?;
+        let tx = conn.transaction()?;
+        let conn = &tx;
+        prune_refreshed_providers(conn, &s_id_save, volume_number, &res_c.provider_errors)?;
 
         // Insert fresh candidates
         for c in &res_c.candidates {
@@ -652,6 +667,7 @@ pub async fn discover_for_volume_with_opts(
             )?;
         }
 
+        tx.commit()?;
         Ok(())
     })
     .await?;
@@ -855,11 +871,9 @@ pub async fn discover_missing_for_series(
         let s_title = series_title.clone();
 
         db.call(move |conn| {
-            conn.execute(
-                "DELETE FROM discovered_release_candidates
-                 WHERE series_id = ?1 AND ABS(volume_number - ?2) < 0.001",
-                params![s_id_save, vol],
-            )?;
+            let tx = conn.transaction()?;
+            let conn = &tx;
+            prune_refreshed_providers(conn, &s_id_save, vol, &res_c.provider_errors)?;
 
             for c in &res_c.candidates {
                 conn.execute(
@@ -952,6 +966,7 @@ pub async fn discover_missing_for_series(
                 )?;
             }
 
+            tx.commit()?;
             Ok(())
         })
         .await?;
@@ -974,6 +989,35 @@ mod tests {
         classify_candidate_release, score_and_rank_candidates, score_candidate, CandidateMatchType,
     };
     use crate::sync::reconciliation::{save_reconciliation, ReconciliationStatus, ReconciliationSummary};
+
+    #[test]
+    fn provider_failure_preserves_only_unrefreshed_references() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE discovered_release_candidates (
+            series_id TEXT, volume_number REAL, provider TEXT, candidate_id TEXT);
+            INSERT INTO discovered_release_candidates VALUES
+            ('manga:1',17,'madokami','encoded%21'),
+            ('manga:1',17,'nyaa','other'),
+            ('manga:1',18,'nyaa','next');",
+        )
+        .unwrap();
+        let errors = HashMap::from([("madokami".to_owned(), "offline".to_owned())]);
+        prune_refreshed_providers(&c, "manga:1", 17.0, &errors).unwrap();
+        let ids = || {
+            c.prepare(
+                "SELECT candidate_id FROM discovered_release_candidates ORDER BY candidate_id",
+            )
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+        };
+        assert_eq!(ids(), ["encoded%21", "next"]);
+        prune_refreshed_providers(&c, "manga:1", 17.0, &HashMap::new()).unwrap();
+        assert_eq!(ids(), ["next"]);
+    }
 
     fn setup_test_db() -> Db {
         Db::open(std::path::Path::new(":memory:")).unwrap()

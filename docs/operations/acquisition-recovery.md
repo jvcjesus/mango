@@ -43,3 +43,7 @@ Check the service revision and read-only canonical mounts. Stop only Mango TEST,
 - [ ] Validate live retrieval through each configured provider with individually authorized fixtures.
 - [ ] Validate optional publication and exact Komga verification in a separate writable sandbox with an isolated Komga server.
 - [ ] Measure source search latency and queue throughput at production library scale. Extend provider scoring, per-series scheduling and language-specific edition coverage only where evidence supports it.
+
+## Provider outages
+
+Both single-volume and series discovery replace results in a transaction. A provider error preserves the previous references for that provider so outstanding reviews can still resolve their exact selection. Fresh discovery results exclude older failed-provider entries. A later successful refresh can retire stale references. Staged byte counts come from the saved archive even when the in-memory transfer worker still has a zero-byte progress sample.

@@ -320,6 +320,9 @@ impl Downloads {
             }
         }
         for entry in &mut view.queue {
+            if entry.state == "staged" {
+                continue;
+            }
             if let Some(p) = self.tracker.get_progress(entry.chapter_id) {
                 entry.bytes_downloaded = Some(p.bytes_downloaded);
                 if p.total_bytes.is_some() {
