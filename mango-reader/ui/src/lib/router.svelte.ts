@@ -1,6 +1,7 @@
 // Routes live after the # in the address, so the server only ever serves one page
 // and Mango works under any sub-path.
 
+import { toolPath } from './settingsNav';
 import { tick } from 'svelte';
 
 export const route = $state({
@@ -15,7 +16,7 @@ export const route = $state({
 // to from a new one, and holds how far down each was left.
 let at = 0;
 let replacing = false;
-const trail = new Map<number, { path: string; top: number }>();
+const trail = new Map<number, { path: string; address: string; top: number }>();
 
 // The browser would put the scroll back before the screen has anything to scroll.
 history.scrollRestoration = 'manual';
@@ -41,7 +42,13 @@ function settle(top: number) {
   tick().then(step);
 }
 
+let opener: HTMLElement | undefined;
+export function rememberTool(event: MouseEvent) {
+  if (!event.ctrlKey && !event.metaKey && !event.shiftKey) opener = event.currentTarget as HTMLElement;
+}
+
 function arrive() {
+  const closing = route.query.has("tool");
   const known = history.state?.mango;
   route.returned = typeof known === 'number';
   if (route.returned) at = known;
@@ -51,9 +58,17 @@ function arrive() {
   }
   replacing = false;
   read();
-  const top = (route.returned && trail.get(at)?.top) || 0;
-  trail.set(at, { path: route.path, top });
-  settle(top);
+  const address = route.path + (route.query.size ? '?' + route.query.toString() : '');
+  const overlay = route.query.has('tool');
+  if (closing && !overlay) {
+    const target = opener;
+    opener = undefined;
+    void tick().then(() => target?.focus({ preventScroll: true }));
+  }
+  const top = overlay ? scrollY : (route.returned && trail.get(at)?.top) || 0;
+  trail.set(at, { path: route.path, address, top });
+  if (overlay) turn++;
+  else settle(top);
 }
 
 addEventListener('hashchange', arrive);
@@ -87,4 +102,10 @@ export function back(fallback = '/') {
 export function up(to: string) {
   if (trail.get(at - 1)?.path === to) history.back();
   else go(to, true);
+}
+
+export function closeTool() {
+  const origin = toolPath(route.path, route.query);
+  if (trail.get(at - 1)?.address === origin) history.back();
+  else go(origin, true);
 }

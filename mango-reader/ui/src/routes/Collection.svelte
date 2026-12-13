@@ -1,4 +1,5 @@
 <script lang="ts">
+  import ToolLink from '../lib/ToolLink.svelte';
   import { onMount } from 'svelte';
   import { getSyncMappings, type TrackerMapping, get, getFollowedReconciliations, message, reconcileManga, type ReconciliationSummary } from '../lib/api';
   import SeriesTools from '../lib/SeriesTools.svelte';
@@ -117,9 +118,9 @@
   </header>
   <LibraryNav />
   {#if result}<p role="status">{result}</p>{/if}
-  {#if error}<p role="alert">{error} <a href="#/settings/komga">Komga settings</a></p>{/if}
+  {#if error}<p role="alert">{error} <ToolLink tool="komga">Komga settings</ToolLink></p>{/if}
   {#each data.libraries as lib}
-    {#if lib.series === null}<p role="alert">{lib.language} inventory unavailable. Totals exclude this library. <a href="#/settings/komga">Check connection</a></p>{/if}
+    {#if lib.series === null}<p role="alert">{lib.language} inventory unavailable. Totals exclude this library. <ToolLink tool="komga">Check connection</ToolLink></p>{/if}
   {/each}
   {#if loading}
     <p role="status">Checking Komga…</p>
@@ -140,7 +141,7 @@
             <button class="btn spot" disabled={!!checking} onclick={() => recheck(row)}>{checking === row.mangaId ? 'Checking…' : 'Recheck'}</button>
           </div>
         {:else}
-          <a class="btn" href="#/settings/trackers">Tracker mappings</a>
+          <ToolLink class="btn" tool="trackers">Tracker mappings</ToolLink>
         {/if}
       </article>
       {/each}
@@ -206,7 +207,7 @@
       {#if reviewCount}<a href="#/library?view=review">{reviewCount} to check</a>{/if}
     </div>
     {#if field}
-      <p class="muted">These fields are missing in the Komga index. Check the edition before changing metadata. <a href="#/settings/maintenance">Library maintenance</a></p>
+      <p class="muted">These fields are missing in the Komga index. Check the edition before changing metadata. <ToolLink tool="maintenance">Library maintenance</ToolLink></p>
     {/if}
     <details class="reader-setup">
       <summary>{reader ? 'Change Komga reader address' : 'Set up reading in Komga'}</summary>

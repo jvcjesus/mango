@@ -1,3 +1,4 @@
+import { settingFor } from "./settingsNav";
 import { describe, expect, it } from 'vitest';
 import { formatLastChecked, formatNextCheck, ago } from './util';
 import type { TitleAvailabilityWatcherDto } from './api';
@@ -133,40 +134,10 @@ describe('M12 Design System & Timestamp Normalization', () => {
   });
 
   describe('Settings Category Routing & Aliases', () => {
-    const ROUTE_ALIASES: Record<string, { tabId: string; pipelineSection?: string }> = {
-      komga: { tabId: 'pipeline', pipelineSection: 'paths' },
-      mangabaka: { tabId: 'pipeline', pipelineSection: 'metadata' },
-      providers: { tabId: 'pipeline', pipelineSection: 'providers' },
-      automation: { tabId: 'pipeline', pipelineSection: 'automation' },
-      profiles: { tabId: 'pipeline', pipelineSection: 'automation' },
-      opentome: { tabId: 'pipeline', pipelineSection: 'metadata' },
-      maintenance: { tabId: 'pipeline', pipelineSection: 'maintenance' },
-      storage: { tabId: 'pipeline', pipelineSection: 'diagnostics' },
-      diagnostics: { tabId: 'pipeline', pipelineSection: 'diagnostics' },
-    };
-
-    it('resolves komga subroute to pipeline paths section', () => {
-      const alias = ROUTE_ALIASES['komga'];
-      expect(alias.tabId).toBe('pipeline');
-      expect(alias.pipelineSection).toBe('paths');
-    });
-
-    it('resolves providers subroute to pipeline providers section', () => {
-      const alias = ROUTE_ALIASES['providers'];
-      expect(alias.tabId).toBe('pipeline');
-      expect(alias.pipelineSection).toBe('providers');
-    });
-
-    it('resolves maintenance subroute to pipeline maintenance section', () => {
-      const alias = ROUTE_ALIASES['maintenance'];
-      expect(alias.tabId).toBe('pipeline');
-      expect(alias.pipelineSection).toBe('maintenance');
-    });
-
-    it('preserves pipeline route directly without mutation', () => {
-      const subroute = 'pipeline';
-      const resolvedTabId = ROUTE_ALIASES[subroute]?.tabId ?? subroute;
-      expect(resolvedTabId).toBe('pipeline');
-    });
+    for (const key of ['komga', 'providers', 'maintenance', 'opentome', 'storage', 'profiles']) {
+      it('opens the dedicated ' + key + ' controls', () => {
+        expect(settingFor(key, true).section).toBe(key);
+      });
+    }
   });
 });

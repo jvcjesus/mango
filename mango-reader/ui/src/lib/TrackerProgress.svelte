@@ -1,4 +1,5 @@
 <script lang="ts">
+  import ToolLink from './ToolLink.svelte';
   import { onMount } from 'svelte';
   import { getSyncSchedule, runSyncDryRun, type SyncScheduleConfig, type SyncSummary } from './api';
 
@@ -45,7 +46,7 @@
         </li>
       {/each}
     </ul>
-    <a href="#/settings/trackers">Review sync history and matches</a>
+    <ToolLink tool="trackers">Review sync history and matches</ToolLink>
   {/if}
 </details>
 

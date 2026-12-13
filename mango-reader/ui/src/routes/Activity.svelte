@@ -1,4 +1,5 @@
 <script lang="ts">
+  import ToolLink from '../lib/ToolLink.svelte';
   import { session } from '../lib/session.svelte';
   import { untrack } from 'svelte';
   import {
@@ -425,7 +426,7 @@
 
       <!-- Quick Action Controls -->
       <div class="header-actions">
-        {#if session.admin}<a class="btn pill" href="#/settings/notifications">Notifications</a>{/if}
+        {#if session.admin}<ToolLink class="btn pill" tool="notifications">Notifications</ToolLink>{/if}
         {#if activeTab === 'inbox'}
           <button class="btn pill" onclick={loadReviewQueue} disabled={reviewLoading}>
             <Icon name="refresh" size={14} /> Refresh Inbox

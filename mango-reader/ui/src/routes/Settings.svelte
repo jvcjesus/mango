@@ -97,7 +97,7 @@
   } from '../lib/api';
   import { confirm } from '../lib/confirm.svelte';
   import { COVERS, display, MENUS, setDisplay, SIZES } from '../lib/display.svelte';
-  import Icon, { type IconName } from '../lib/Icon.svelte';
+  import Icon from '../lib/Icon.svelte';
   import Notice from '../lib/Notice.svelte';
   import { pref, setPref } from '../lib/prefs.svelte';
   import { KINDS, profile, setProfile, type Kind } from '../lib/reader';
@@ -110,83 +110,14 @@
   import { checkVersion, version as about } from '../lib/version.svelte';
   import { activeName, contrast, isHex, palette, PRESETS, saveTheme, sound, SPOTS, theme, type Theme } from '../lib/theme.svelte';
 
-  // One group is on screen at a time. Which one is in the address: #/settings/<id>.
-  const TABS: { id: string; label: string; icon: IconName; about: string }[] = $derived([
-    { id: 'appearance', label: 'Appearance', icon: 'eye', about: 'Themes, colours and print effects.' },
-    { id: 'reader', label: 'Reader', icon: 'book', about: 'How each kind of series is read.' },
-    { id: 'library', label: 'Library', icon: 'bookmark', about: 'Categories, and the check for new chapters.' },
-    { id: 'downloads', label: 'Downloads', icon: 'download', about: 'Chapters kept on this server.' },
-    ...(session.admin ? [{ id: 'pipeline', label: 'Pipeline', icon: 'upload' as IconName, about: 'Komga publication, MangaBaka, and image optimization.' }] : []),
-    ...(session.admin ? [{ id: 'notifications', label: 'Notifications', icon: 'bell' as IconName, about: 'ntfy notifications and delivery preferences.' }] : []),
-    { id: 'sources', label: 'Sources', icon: 'puzzle', about: 'Where titles come from, and backups in and out.' },
-    { id: 'trackers', label: 'Trackers', icon: 'link', about: 'Keep reading progress in step with a tracking site.' },
-    { id: 'account', label: 'Account', icon: 'user', about: 'The password, signing out, and who else may use this Mango.' },
-    { id: 'about', label: 'About', icon: 'info', about: 'The tour, this version, and newer ones.' },
-  ]);
 
-  // Deep-link route aliases for M12 Settings categories
-  const ROUTE_ALIASES: Record<string, { tabId: string; pipelineSection?: string }> = {
-    komga: { tabId: 'pipeline', pipelineSection: 'paths' },
-    mangabaka: { tabId: 'pipeline', pipelineSection: 'metadata' },
-    providers: { tabId: 'pipeline', pipelineSection: 'providers' },
-    automation: { tabId: 'pipeline', pipelineSection: 'automation' },
-    profiles: { tabId: 'pipeline', pipelineSection: 'automation' },
-    opentome: { tabId: 'pipeline', pipelineSection: 'metadata' },
-    maintenance: { tabId: 'pipeline', pipelineSection: 'maintenance' },
-    storage: { tabId: 'pipeline', pipelineSection: 'diagnostics' },
-    diagnostics: { tabId: 'pipeline', pipelineSection: 'diagnostics' },
-  };
-
-  let pipelineFilter = $state<string>('all');
-
-  const rawSubroute = $derived(route.path.split('/')[2] || 'appearance');
-  const resolvedTabId = $derived(ROUTE_ALIASES[rawSubroute]?.tabId ?? rawSubroute);
-  const tab = $derived(TABS.find((entry) => entry.id === resolvedTabId) ?? TABS[0]);
-
-  $effect(() => {
-    const alias = ROUTE_ALIASES[rawSubroute];
-    if (alias?.pipelineSection) {
-      pipelineFilter = alias.pipelineSection;
-    }
-  });
-
-  const currentCategory = $derived.by(() => {
-    if (['appearance', 'reader', 'account', 'about'].includes(tab.id)) return 'general';
-    if (tab.id === 'library') return 'library';
-    if (tab.id === 'downloads') return 'acquisition';
-    if (['trackers', 'notifications', 'sources'].includes(tab.id)) return 'tracking';
-    if (tab.id === 'pipeline') {
-      if (['providers', 'automation'].includes(pipelineFilter)) return 'acquisition';
-      if (['maintenance', 'diagnostics'].includes(pipelineFilter)) return 'advanced';
-      return 'library';
-    }
-    return 'general';
-  });
-
-  function selectCategory(catId: string) {
-    if (catId === 'general') {
-      location.hash = '#/settings/appearance';
-    } else if (catId === 'library') {
-      pipelineFilter = 'paths';
-      location.hash = '#/settings/pipeline';
-    } else if (catId === 'acquisition') {
-      pipelineFilter = 'providers';
-      location.hash = '#/settings/pipeline';
-    } else if (catId === 'tracking') {
-      location.hash = '#/settings/trackers';
-    } else if (catId === 'advanced') {
-      pipelineFilter = 'maintenance';
-      location.hash = '#/settings/pipeline';
-    }
-  }
-
-  // On a narrow screen the groups are a strip that scrolls sideways; keep the open one in view.
-  let rail = $state<HTMLElement>();
-  $effect(() => {
-    void tab.id;
-    const open = rail?.querySelector<HTMLElement>('[aria-current]');
-    if (rail && open) rail.scrollTo({ left: open.offsetLeft - 24 });
-  });
+  import { settingFor } from '../lib/settingsNav';
+  import SettingsIndex from '../lib/SettingsIndex.svelte';
+  let { section = '', seriesId = '' }: { section?: string; seriesId?: string } = $props();
+  const rawSubroute = $derived(section || route.path.split('/')[2] || '');
+  const selected = $derived(settingFor(rawSubroute, session.admin));
+  const pipelineFilter = $derived(selected.section);
+  const tab = $derived({ ...selected, id: selected.section ? 'pipeline' : selected.key });
 
   // Body text needs this much contrast between ink and paper to stay readable.
   const ENOUGH = 7;
@@ -969,24 +900,52 @@
     }
   }
 
+  let configReady = $state(false);
   let askedPipeline = false;
   $effect(() => {
     if (tab.id !== 'pipeline' || askedPipeline || !session.admin) return;
     askedPipeline = true;
-    loadPipeline();
+    void loadPipeline();
+    switch (pipelineFilter) {
+      case 'opentome': void loadOpenTome(); break;
+      case 'matches': void loadMetadataReviewQueue(); break;
+      case 'maintenance': void loadNormalizationHistory(); break;
+      case 'naming': void loadNamingBackups(); break;
+      case 'profiles': void loadProfiles(); break;
+      case 'providers': void loadSourceHealth(); break;
+      case 'automation': void loadAutoAcquireSettings(); void loadMonitoringSettings(); break;
+      case 'diagnostics': void runIntegrityAudit(); break;
+    }
   });
 
   async function loadPipeline() {
     pipelineLoading = true;
     pipelineError = null;
     try {
-      const [cfg, evts, acq] = await Promise.all([
-        get<PipelineConfig>('/pipeline/config'),
-        get<PipelineEvent[]>('/pipeline/events'),
-        getAcquisitionSettings().catch(() => null),
-      ]);
+      configReady = false;
+      if (pipelineFilter === 'providers' || pipelineFilter === 'automation') {
+        const acq = await getAcquisitionSettings();
+        acquisition = acq;
+        torboxEnabledInput = acq.torboxEnabled ?? false;
+        torboxUrlInput = acq.torboxUrl ?? 'https://api.torbox.app/v1/api';
+        torboxTokenInput = acq.hasTorboxToken ? '********' : '';
+        nyaaEnabledInput = acq.nyaaEnabled ?? true;
+        nyaaUrlInput = acq.nyaaUrl ?? 'https://nyaa.si';
+        nyaaCategoryInput = acq.nyaaCategory ?? '3_1';
+        madokamiEnabledInput = acq.madokamiEnabled ?? true;
+        madokamiUrlInput = acq.madokamiUrl ?? 'https://manga.madokami.al';
+        madokamiUsernameInput = acq.hasMadokamiCredentials ? '********' : '';
+        madokamiPasswordInput = acq.hasMadokamiCredentials ? '********' : '';
+        operatingModeInput = (acq.operatingMode === 'normal' ? 'normal' : 'simulation');
+        autoPublishManualInput = acq.autoPublishManualAcquisitions ?? false;
+        volumeOrderingPolicyInput = (acq.volumeOrderingPolicy === 'any_available' ? 'any_available' : 'sequential_priority');
+
+        configReady = true;
+        return;
+      }
+      if (!['komga', 'metadata', 'publication', 'maintenance', 'naming'].includes(pipelineFilter ?? '')) return;
+      const cfg = await get<PipelineConfig>('/pipeline/config');
       pipeline = cfg;
-      pipelineEvents = evts;
       libraryDirInput = cfg.library_dir ?? '';
       chineseLibraryDirInput = cfg.chinese_library_dir ?? '';
       mangabakaUrlInput = cfg.mangabaka_url ?? 'https://api.mangabaka.org/v1';
@@ -1006,31 +965,14 @@
       bundledOptimizerPresent = cfg.bundled_optimizer_present ?? false;
       resolvedOptimizerBin = cfg.resolved_optimizer_bin ?? null;
 
-      if (acq) {
-        acquisition = acq;
-        torboxEnabledInput = acq.torboxEnabled ?? false;
-        torboxUrlInput = acq.torboxUrl ?? 'https://api.torbox.app/v1/api';
-        torboxTokenInput = acq.hasTorboxToken ? '********' : '';
-        nyaaEnabledInput = acq.nyaaEnabled ?? true;
-        nyaaUrlInput = acq.nyaaUrl ?? 'https://nyaa.si';
-        nyaaCategoryInput = acq.nyaaCategory ?? '3_1';
-        madokamiEnabledInput = acq.madokamiEnabled ?? true;
-        madokamiUrlInput = acq.madokamiUrl ?? 'https://manga.madokami.al';
-        madokamiUsernameInput = acq.hasMadokamiCredentials ? '********' : '';
-        madokamiPasswordInput = acq.hasMadokamiCredentials ? '********' : '';
-        operatingModeInput = (acq.operatingMode === 'normal' ? 'normal' : 'simulation');
-        autoPublishManualInput = acq.autoPublishManualAcquisitions ?? false;
-        volumeOrderingPolicyInput = (acq.volumeOrderingPolicy === 'any_available' ? 'any_available' : 'sequential_priority');
+      configReady = true;
+      if (pipelineFilter === 'publication') pipelineEvents = await get<PipelineEvent[]>('/pipeline/events');
+      if (!targetSeries && (pipelineFilter === 'maintenance' || pipelineFilter === 'naming')) {
+        komgaLibraries = [
+          {id: cfg.komga_library_id, name: 'English', root: ''},
+          {id: cfg.komga_chinese_library_id, name: 'Chinese', root: ''},
+        ].flatMap(lib => lib.id ? [{id: lib.id, name: lib.name, root: lib.root || '', unavailable: false}] : []);
       }
-
-      loadProfiles();
-      loadSourceHealth();
-      loadMetadataReviewQueue();
-      loadNormalizationHistory();
-      loadOpenTome();
-      loadAutoAcquireSettings();
-      loadMonitoringSettings();
-      runIntegrityAudit();
     } catch (e) {
       pipelineError = message(e);
     } finally {
@@ -1295,7 +1237,7 @@
     }
   }
 
-  // ---------- Library Naming Standardization & Audit ----------
+  // ---------- Review book names ----------
   let namingLibraryId = $state<string>('');
   let namingAuditing = $state<boolean>(false);
   let namingApplying = $state<boolean>(false);
@@ -1309,6 +1251,7 @@
   let namingUpdateCbz = $state<boolean>(false);
 
   async function loadNamingBackups() {
+    if (targetSeries) return;
     namingBackupsLoading = true;
     try {
       namingBackups = await getNamingBackups();
@@ -1422,6 +1365,7 @@
   let maintenanceError = $state<string | null>(null);
 
   async function loadNormalizationHistory() {
+    if (targetSeries) return;
     historyLoading = true;
     try {
       normalizationHistory = await getNormalizationHistory(50);
@@ -1432,7 +1376,8 @@
     }
   }
 
-  const targetSeries = $derived(rawSubroute === 'maintenance' ? route.query.get('series') : null);
+  const targetSeries = $derived(['maintenance', 'naming'].includes(selected.key)
+    ? (section ? seriesId || null : route.query.get('series')) : null);
   const analysisLibrary = $derived(targetSeries ? pipeline.komga_library_id : maintenanceLibraryId);
   let analysisVersion = 0;
   $effect(() => {
@@ -1770,26 +1715,30 @@
   }
 
   async function savePipeline() {
-    if (!pipeline) return;
+    if (!configReady || pipelineLoading || pipelineSaving) return;
     pipelineSaving = true;
     pipelineError = null;
     try {
-      const patch: PipelineConfig = {
-        ...pipeline,
+      const patch: PipelineConfig = { ...pipeline };
+      if (pipelineFilter === 'publication') Object.assign(patch, {
         library_dir: libraryDirInput.trim() || null,
         chinese_library_dir: chineseLibraryDirInput.trim() || null,
+        optimizer_bin: optimizerBinInput.trim() || null,
+        target_height: Number(targetHeightInput) || 2400,
+        image_quality: Number(imageQualityInput) || 90,
+        min_savings_percent: Number(minSavingsPercentInput) >= 0 ? Number(minSavingsPercentInput) : 10,
+      });
+      if (pipelineFilter === 'metadata') Object.assign(patch, {
         mangabaka_url: mangabakaUrlInput.trim() || null,
         mangabaka_token: mangabakaTokenInput.trim() || null,
+      });
+      if (pipelineFilter === 'komga') Object.assign(patch, {
         komga_url: komgaUrlInput.trim() || null,
         komga_api_key: komgaApiKeyInput.trim() || null,
         komga_library_id: komgaLibraryIdInput.trim() || null,
         komga_chinese_library_id: komgaChineseLibraryIdInput.trim() || null,
         komga_scan_enabled: komgaScanEnabledInput,
-        optimizer_bin: optimizerBinInput.trim() || null,
-        target_height: Number(targetHeightInput) || 2400,
-        image_quality: Number(imageQualityInput) || 90,
-        min_savings_percent: Number(minSavingsPercentInput) >= 0 ? Number(minSavingsPercentInput) : 10,
-      };
+      });
       const acqPatch: AcquisitionConfigPatch = {
         torboxEnabled: torboxEnabledInput,
         torboxUrl: torboxUrlInput.trim() || undefined,
@@ -1801,15 +1750,16 @@
         madokamiUrl: madokamiUrlInput.trim() || undefined,
         madokamiUsername: madokamiUsernameInput === 'CLEAR' ? '' : (madokamiUsernameInput && madokamiUsernameInput !== '********' ? madokamiUsernameInput.trim() : undefined),
         madokamiPassword: madokamiPasswordInput === 'CLEAR' ? '' : (madokamiPasswordInput && madokamiPasswordInput !== '********' ? madokamiPasswordInput.trim() : undefined),
-        operatingMode: operatingModeInput,
-        autoPublishManualAcquisitions: autoPublishManualInput,
-        volumeOrderingPolicy: volumeOrderingPolicyInput,
       };
-      await Promise.all([
-        send('PUT', '/pipeline/config', patch),
-        putAcquisitionSettings(acqPatch),
-      ]);
-      toast.success('Acquisition pipeline settings saved');
+      if (pipelineFilter === 'providers') await putAcquisitionSettings(acqPatch);
+      else if (pipelineFilter === 'automation') {
+        await putAcquisitionSettings({
+          operatingMode: operatingModeInput,
+          autoPublishManualAcquisitions: autoPublishManualInput,
+          volumeOrderingPolicy: volumeOrderingPolicyInput,
+        });
+      } else await send('PUT', '/pipeline/config', patch);
+      toast.success(selected.label + ' settings saved');
       await loadPipeline();
     } catch (e) {
       pipelineError = message(e);
@@ -2063,10 +2013,7 @@
     if (tab.id !== 'trackers' || askedSyncHistory) return;
     askedSyncHistory = true;
     void loadSyncHistory();
-    if (session.admin && !askedPipeline) {
-      askedPipeline = true;
-      void loadPipeline();
-    }
+
   });
 
   // ---------- version ----------
@@ -2089,9 +2036,12 @@
   const day = (iso: string | null) => (iso ? new Date(iso).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' }) : '');
 
   let localDir = $state('');
-  get<{ version: string; localDir: string }>('/health')
-    .then((health) => ((version = health.version), (localDir = health.localDir)))
-    .catch(() => {});
+  $effect(() => {
+    if (!['sources', 'about'].includes(tab.id)) return;
+    void get<{ version: string; localDir: string }>('/health')
+      .then((health) => ((version = health.version), (localDir = health.localDir)))
+      .catch(() => {});
+  });
 
   // What "Export my files" would hold, asked for when the Downloads group opens.
   type FilesSize = { titles: number; chapters: number; bytes: number };
@@ -2134,76 +2084,18 @@
   </div>
 {/snippet}
 
-<div class="page">
-  <div class="page-head">
-    <div class="head-left">
-      <h1 class="display">SETTINGS</h1>
-      <div class="pill-group category-switcher" role="tablist" aria-label="Settings categories">
-        <button
-          class="pill"
-          class:active={currentCategory === 'general'}
-          onclick={() => selectCategory('general')}
-          role="tab"
-          aria-selected={currentCategory === 'general'}
-        >
-          <Icon name="sliders" size={14} /> General
-        </button>
-        <button
-          class="pill"
-          class:active={currentCategory === 'library'}
-          onclick={() => selectCategory('library')}
-          role="tab"
-          aria-selected={currentCategory === 'library'}
-        >
-          <Icon name="book" size={14} /> Library & Metadata
-        </button>
-        <button
-          class="pill"
-          class:active={currentCategory === 'acquisition'}
-          onclick={() => selectCategory('acquisition')}
-          role="tab"
-          aria-selected={currentCategory === 'acquisition'}
-        >
-          <Icon name="download" size={14} /> Acquisition
-        </button>
-        <button
-          class="pill"
-          class:active={currentCategory === 'tracking'}
-          onclick={() => selectCategory('tracking')}
-          role="tab"
-          aria-selected={currentCategory === 'tracking'}
-        >
-          <Icon name="link" size={14} /> Tracking & Updates
-        </button>
-        <button
-          class="pill"
-          class:active={currentCategory === 'advanced'}
-          onclick={() => selectCategory('advanced')}
-          role="tab"
-          aria-selected={currentCategory === 'advanced'}
-        >
-          <Icon name="puzzle" size={14} /> Advanced
-        </button>
-      </div>
-    </div>
-  </div>
 
-  <div class="layout">
-    <nav class="rail" aria-label="Settings groups" bind:this={rail}>
-      {#each TABS as entry (entry.id)}
-        <a href="#/settings/{entry.id}" aria-current={entry.id === tab.id ? 'page' : undefined}>
-          <Icon name={entry.icon} size={18} />
-          <span>{entry.label}</span>
-          {#if entry.id === 'about' && v?.updateAvailable}<span class="tag spot">New</span>{/if}
-        </a>
-      {/each}
-    </nav>
-
+<div class:page={!section} class:embedded={!!section}>
+  {#if !section}<h1 class="display settings-heading">Settings</h1>{/if}
+  <div class:layout={!section}>
+    {#if !section}<SettingsIndex active={selected.key} />{/if}
     <div class="pane">
-      <div class="section-head">
-        <h2 class="display">{tab.label.toUpperCase()}</h2>
-        <span class="muted">{tab.about}</span>
-      </div>
+      {#if !section}
+        <div class="section-head">
+          <h2 class="display">{selected.label}</h2>
+          <span class="muted">{selected.about}</span>
+        </div>
+      {/if}
 
       <Notice {error} />
 
@@ -2468,33 +2360,117 @@
           <div class="set stack"><Notice error={pipelineError} /></div>
         {/if}
 
-        <div class="pipeline-section-bar">
-          <div class="pill-group" role="tablist" aria-label="Pipeline sections">
-            <button class="pill mini" class:active={pipelineFilter === 'all'} onclick={() => pipelineFilter = 'all'}>
-              All Sections
-            </button>
-            <button class="pill mini" class:active={pipelineFilter === 'paths'} onclick={() => pipelineFilter = 'paths'}>
-              Paths & Komga
-            </button>
-            <button class="pill mini" class:active={pipelineFilter === 'metadata'} onclick={() => pipelineFilter = 'metadata'}>
-              Metadata (MangaBaka/KOMF)
-            </button>
-            <button class="pill mini" class:active={pipelineFilter === 'providers'} onclick={() => pipelineFilter = 'providers'}>
-              Providers & TorBox
-            </button>
-            <button class="pill mini" class:active={pipelineFilter === 'automation'} onclick={() => pipelineFilter = 'automation'}>
-              Automation & Profiles
-            </button>
-            <button class="pill mini" class:active={pipelineFilter === 'maintenance'} onclick={() => pipelineFilter = 'maintenance'}>
-              Normalization & Maintenance
-            </button>
-            <button class="pill mini" class:active={pipelineFilter === 'diagnostics'} onclick={() => pipelineFilter = 'diagnostics'}>
-              Hygiene & Diagnostics
-            </button>
-          </div>
-        </div>
 
-        {#if pipelineFilter === 'all' || pipelineFilter === 'paths'}
+        {#if pipelineLoading}<p role="status">Loading {selected.label}…</p>{/if}
+        {#if pipelineFilter === 'komga'}
+          <section class="card">
+            <h3>Komga Server Integration</h3>
+            <div class="set">
+              <div class="what">
+                <strong>Enable Komga Integration</strong>
+                <span>Connect to your Komga instance for ownership discovery and library synchronization.</span>
+              </div>
+              <div class="how">
+                {@render toggle(pipeline.komga_enabled, 'Komga integration', () => {
+                  if (pipeline) pipeline.komga_enabled = !pipeline.komga_enabled;
+                })}
+              </div>
+            </div>
+            <div class="set">
+              <div class="what">
+                <strong>Post-Publication Library Scan</strong>
+                <span>Automatically trigger a library rescan in Komga when new volumes or chapters are published into the permanent library.</span>
+              </div>
+              <div class="how">
+                {@render toggle(komgaScanEnabledInput, 'Post-publication scan', () => {
+                  komgaScanEnabledInput = !komgaScanEnabledInput;
+                })}
+              </div>
+            </div>
+            <div class="set stack">
+              <div class="what">
+                <strong>Komga Server URL</strong>
+                <span>Address of your Komga server. <em>Note for Docker:</em> <code>127.0.0.1</code> inside the container refers to the container itself. Use <code>http://host.docker.internal:25600</code> or your host LAN IP (e.g. <code>http://10.0.0.140:25600</code>) to reach host Komga.</span>
+              </div>
+              <div class="how wide">
+                <label class="field grow">
+                  <input type="url" bind:value={komgaUrlInput} placeholder="http://127.0.0.1:25600" autocomplete="off" />
+                </label>
+              </div>
+            </div>
+            <div class="set stack">
+              <div class="what">
+                <strong>Komga API Key</strong>
+                <span>API key generated in Komga under User Settings &gt; API Keys. Read-only validation never scans libraries.</span>
+              </div>
+              <div class="how wide">
+                <label class="field grow">
+                  <input type="password" bind:value={komgaApiKeyInput} placeholder={pipeline.has_komga_api_key ? 'Configured (type CLEAR to remove)' : 'Komga API Key'} autocomplete="off" />
+                </label>
+                <button class="btn" onclick={testKomga} disabled={komgaTesting}>
+                  <Icon name="refresh" size={16} />
+                  {komgaTesting ? 'Validating…' : 'Validate Connection'}
+                </button>
+                <button class="btn" onclick={discoverKomgaLibraries} disabled={discoveringKomgaLibraries}>
+                  <Icon name="search" size={16} />
+                  {discoveringKomgaLibraries ? 'Discovering…' : 'Discover Libraries'}
+                </button>
+              </div>
+            </div>
+            <div class="set stack">
+              <div class="what">
+                <strong>English / Default Library</strong>
+                <span>Target Komga library for canonical English manga acquisitions. Discovered from Komga or entered manually.</span>
+              </div>
+              <div class="how wide">
+                {#if komgaLibraries.length > 0}
+                  <select class="btn grow" bind:value={komgaLibraryIdInput}>
+                    <option value="">All libraries (or enter manual ID below)</option>
+                    {#if komgaLibraryIdInput && !komgaLibraries.some((l) => l.id === komgaLibraryIdInput)}
+                      <option value={komgaLibraryIdInput}>Current / Custom: {komgaLibraryIdInput}</option>
+                    {/if}
+                    {#each komgaLibraries as lib}
+                      <option value={lib.id}>{lib.name} ({lib.id})</option>
+                    {/each}
+                  </select>
+                {/if}
+                <label class="field grow">
+                  <input type="text" bind:value={komgaLibraryIdInput} placeholder="All libraries or specific Library ID" autocomplete="off" />
+                </label>
+              </div>
+            </div>
+            <div class="set stack">
+              <div class="what">
+                <strong>Chinese Library (Optional)</strong>
+                <span>Target Komga library for Chinese-translated manga (Bilibili, etc.).</span>
+              </div>
+              <div class="how wide">
+                {#if komgaLibraries.length > 0}
+                  <select class="btn grow" bind:value={komgaChineseLibraryIdInput}>
+                    <option value="">Same as default / unassigned</option>
+                    {#if komgaChineseLibraryIdInput && !komgaLibraries.some((l) => l.id === komgaChineseLibraryIdInput)}
+                      <option value={komgaChineseLibraryIdInput}>Current / Custom: {komgaChineseLibraryIdInput}</option>
+                    {/if}
+                    {#each komgaLibraries as lib}
+                      <option value={lib.id}>{lib.name} ({lib.id})</option>
+                    {/each}
+                  </select>
+                {/if}
+                <label class="field grow">
+                  <input type="text" bind:value={komgaChineseLibraryIdInput} placeholder="Leave blank to use default, or enter Library ID" autocomplete="off" />
+                </label>
+              </div>
+            </div>
+            {#if komgaTestResult}
+              <div class="set stack">
+                <Notice error={komgaTestResult.ok ? null : komgaTestResult.message}>
+                  {#if komgaTestResult.ok}<span>{komgaTestResult.message}</span>{/if}
+                </Notice>
+              </div>
+            {/if}
+          </section>
+        {/if}
+        {#if pipelineFilter === 'publication'}
         <section class="card">
           <h3>Acquisition Pipeline</h3>
             <div class="set">
@@ -2581,9 +2557,103 @@
               {/if}
             </div>
           </section>
+          <section class="card">
+            <h3>Image Optimization</h3>
+            <div class="set">
+              <div class="what">
+                <strong>Enable Image Optimization</strong>
+                <span>Non-destructively shrink CBZ archives before permanent library publication using RustyLibraryShrinker.</span>
+              </div>
+              <div class="how">
+                {@render toggle(pipeline.optimize_enabled, 'Image optimization', () => {
+                  if (pipeline) pipeline.optimize_enabled = !pipeline.optimize_enabled;
+                })}
+              </div>
+            </div>
+            <div class="set">
+              <div class="what">
+                <strong>Target Page Height (px)</strong>
+                <span>Maximum/target vertical resolution used during optimization. Default is 2400 px.</span>
+              </div>
+              <div class="how">
+                <label class="field seconds">
+                  <span class="sr">Target page height in pixels</span>
+                  <input type="number" bind:value={targetHeightInput} min="500" max="10000" step="100" />
+                </label>
+              </div>
+            </div>
+            <div class="set">
+              <div class="what">
+                <strong>Image Quality (1–100)</strong>
+                <span>Encoder quality controlling visual fidelity vs file size. Default is 90.</span>
+              </div>
+              <div class="how">
+                <label class="field seconds">
+                  <span class="sr">Image quality from 1 to 100</span>
+                  <input type="number" bind:value={imageQualityInput} min="1" max="100" />
+                </label>
+              </div>
+            </div>
+            <div class="set">
+              <div class="what">
+                <strong>Minimum Size Savings Required (%)</strong>
+                <span>Reject an optimized result if it does not save at least this percentage; preserve/use the original instead. Default is 10%.</span>
+              </div>
+              <div class="how">
+                <label class="field seconds">
+                  <span class="sr">Minimum size savings percentage</span>
+                  <input type="number" bind:value={minSavingsPercentInput} min="0" max="99" />
+                </label>
+              </div>
+            </div>
+            <div class="set stack">
+              <div class="what">
+                <strong>Optimizer Executable Path (Optional Override)</strong>
+                <span>
+                  Defaults to the bundled optimizer inside the Mango container (<code>/opt/mango/bin/RustyLibraryShrinker</code>).
+                  {#if bundledOptimizerPresent}
+                    <strong class="text-spot">Bundled optimizer available.</strong>
+                  {/if}
+                </span>
+              </div>
+              <div class="how wide">
+                <label class="field grow">
+                  <input
+                    type="text"
+                    bind:value={optimizerBinInput}
+                    placeholder={resolvedOptimizerBin ? `${resolvedOptimizerBin} (detected)` : '/opt/mango/bin/RustyLibraryShrinker (bundled default)'}
+                    autocomplete="off"
+                  />
+                </label>
+              </div>
+              {#if optimizerStatus}
+                <div class="path-status-row">
+                  <span class="status-badge status-{optimizerStatus.code}">
+                    {#if optimizerStatus.code === 'valid'}
+                      ✓ Operational ({optimizerStatus.version ?? 'Executable'} — {optimizerStatus.source === 'bundled' ? 'bundled' : optimizerStatus.source === 'path' ? 'system PATH' : 'custom override'}{optimizerStatus.detected_architecture ? ` [${optimizerStatus.detected_architecture}]` : ''})
+                    {:else if optimizerStatus.code === 'missing'}
+                      ✗ Not found ({optimizerStatus.source === 'custom' ? 'custom path' : 'bundled optimizer'})
+                    {:else if optimizerStatus.code === 'not_a_file'}
+                      ✗ Not a file
+                    {:else if optimizerStatus.code === 'not_executable'}
+                      ✗ Not executable by Mango runtime
+                    {:else if optimizerStatus.code === 'failed'}
+                      ✗ Invocation test failed
+                    {:else}
+                      Not configured
+                    {/if}
+                  </span>
+                  {#if optimizerStatus.code === 'valid'}
+                    <span class="status-msg muted">Architecture: {optimizerStatus.detected_architecture ?? 'unknown'} • Verified operational: {optimizerStatus.is_operational ? 'Yes' : 'No'}</span>
+                  {:else if optimizerStatus.message}
+                    <span class="status-msg">{optimizerStatus.message}</span>
+                  {/if}
+                </div>
+              {/if}
+            </div>
+          </section>
         {/if}
-
-        {#if pipelineFilter === 'all' || pipelineFilter === 'metadata'}
+        {#if pipelineFilter === 'metadata'}
           <section class="card">
             <h3>MangaBaka Metadata Enrichment</h3>
             <div class="set">
@@ -2638,12 +2708,13 @@
               <div class="how">{@render toggle(pipeline.komf_enabled ?? false, 'KOMF handoff', () => { if (pipeline) pipeline.komf_enabled = !pipeline.komf_enabled; })}</div></div>
             <div class="set stack"><div class="what"><strong>KOMF server URL</strong><span>Use an address reachable from the Mango server.</span></div><div class="how wide"><label class="field grow"><input type="url" bind:value={pipeline.komf_url} placeholder="https://komf.example" /></label></div></div>
           </section>
-
-          <!-- OpenTome Physical Release Intelligence Card -->
+        {/if}
+        {#if pipelineFilter === 'opentome'}
+          <!-- OpenTome release dates Card -->
           <section class="card">
             <div class="card-header-row">
               <div>
-                <h3>OpenTome Physical Release Intelligence</h3>
+                <h3>OpenTome release dates</h3>
                 <span class="muted">Market-specific physical volume release schedules from published OpenTome SQLite catalogues.</span>
               </div>
               {#if openTomeStatus}
@@ -2855,7 +2926,8 @@
               </div>
             {/if}
           </section>
-
+        {/if}
+        {#if pipelineFilter === 'matches'}
           <!-- Metadata Review & Disambiguation Queue (Milestone v1.5) -->
           <section class="card">
             <div class="card-header-row">
@@ -2922,213 +2994,7 @@
             {/if}
           </section>
         {/if}
-
-        {#if pipelineFilter === 'all' || pipelineFilter === 'paths'}
-          <section class="card">
-            <h3>Komga Server Integration</h3>
-            <div class="set">
-              <div class="what">
-                <strong>Enable Komga Integration</strong>
-                <span>Connect to your Komga instance for ownership discovery and library synchronization.</span>
-              </div>
-              <div class="how">
-                {@render toggle(pipeline.komga_enabled, 'Komga integration', () => {
-                  if (pipeline) pipeline.komga_enabled = !pipeline.komga_enabled;
-                })}
-              </div>
-            </div>
-            <div class="set">
-              <div class="what">
-                <strong>Post-Publication Library Scan</strong>
-                <span>Automatically trigger a library rescan in Komga when new volumes or chapters are published into the permanent library.</span>
-              </div>
-              <div class="how">
-                {@render toggle(komgaScanEnabledInput, 'Post-publication scan', () => {
-                  komgaScanEnabledInput = !komgaScanEnabledInput;
-                })}
-              </div>
-            </div>
-            <div class="set stack">
-              <div class="what">
-                <strong>Komga Server URL</strong>
-                <span>Address of your Komga server. <em>Note for Docker:</em> <code>127.0.0.1</code> inside the container refers to the container itself. Use <code>http://host.docker.internal:25600</code> or your host LAN IP (e.g. <code>http://10.0.0.140:25600</code>) to reach host Komga.</span>
-              </div>
-              <div class="how wide">
-                <label class="field grow">
-                  <input type="url" bind:value={komgaUrlInput} placeholder="http://127.0.0.1:25600" autocomplete="off" />
-                </label>
-              </div>
-            </div>
-            <div class="set stack">
-              <div class="what">
-                <strong>Komga API Key</strong>
-                <span>API key generated in Komga under User Settings &gt; API Keys. Read-only validation never scans libraries.</span>
-              </div>
-              <div class="how wide">
-                <label class="field grow">
-                  <input type="password" bind:value={komgaApiKeyInput} placeholder={pipeline.has_komga_api_key ? 'Configured (type CLEAR to remove)' : 'Komga API Key'} autocomplete="off" />
-                </label>
-                <button class="btn" onclick={testKomga} disabled={komgaTesting}>
-                  <Icon name="refresh" size={16} />
-                  {komgaTesting ? 'Validating…' : 'Validate Connection'}
-                </button>
-                <button class="btn" onclick={discoverKomgaLibraries} disabled={discoveringKomgaLibraries}>
-                  <Icon name="search" size={16} />
-                  {discoveringKomgaLibraries ? 'Discovering…' : 'Discover Libraries'}
-                </button>
-              </div>
-            </div>
-            <div class="set stack">
-              <div class="what">
-                <strong>English / Default Library</strong>
-                <span>Target Komga library for canonical English manga acquisitions. Discovered from Komga or entered manually.</span>
-              </div>
-              <div class="how wide">
-                {#if komgaLibraries.length > 0}
-                  <select class="btn grow" bind:value={komgaLibraryIdInput}>
-                    <option value="">All libraries (or enter manual ID below)</option>
-                    {#if komgaLibraryIdInput && !komgaLibraries.some((l) => l.id === komgaLibraryIdInput)}
-                      <option value={komgaLibraryIdInput}>Current / Custom: {komgaLibraryIdInput}</option>
-                    {/if}
-                    {#each komgaLibraries as lib}
-                      <option value={lib.id}>{lib.name} ({lib.id})</option>
-                    {/each}
-                  </select>
-                {/if}
-                <label class="field grow">
-                  <input type="text" bind:value={komgaLibraryIdInput} placeholder="All libraries or specific Library ID" autocomplete="off" />
-                </label>
-              </div>
-            </div>
-            <div class="set stack">
-              <div class="what">
-                <strong>Chinese Library (Optional)</strong>
-                <span>Target Komga library for Chinese-translated manga (Bilibili, etc.).</span>
-              </div>
-              <div class="how wide">
-                {#if komgaLibraries.length > 0}
-                  <select class="btn grow" bind:value={komgaChineseLibraryIdInput}>
-                    <option value="">Same as default / unassigned</option>
-                    {#if komgaChineseLibraryIdInput && !komgaLibraries.some((l) => l.id === komgaChineseLibraryIdInput)}
-                      <option value={komgaChineseLibraryIdInput}>Current / Custom: {komgaChineseLibraryIdInput}</option>
-                    {/if}
-                    {#each komgaLibraries as lib}
-                      <option value={lib.id}>{lib.name} ({lib.id})</option>
-                    {/each}
-                  </select>
-                {/if}
-                <label class="field grow">
-                  <input type="text" bind:value={komgaChineseLibraryIdInput} placeholder="Leave blank to use default, or enter Library ID" autocomplete="off" />
-                </label>
-              </div>
-            </div>
-            {#if komgaTestResult}
-              <div class="set stack">
-                <Notice error={komgaTestResult.ok ? null : komgaTestResult.message}>
-                  {#if komgaTestResult.ok}<span>{komgaTestResult.message}</span>{/if}
-                </Notice>
-              </div>
-            {/if}
-          </section>
-
-          <section class="card">
-            <h3>Image Optimization</h3>
-            <div class="set">
-              <div class="what">
-                <strong>Enable Image Optimization</strong>
-                <span>Non-destructively shrink CBZ archives before permanent library publication using RustyLibraryShrinker.</span>
-              </div>
-              <div class="how">
-                {@render toggle(pipeline.optimize_enabled, 'Image optimization', () => {
-                  if (pipeline) pipeline.optimize_enabled = !pipeline.optimize_enabled;
-                })}
-              </div>
-            </div>
-            <div class="set">
-              <div class="what">
-                <strong>Target Page Height (px)</strong>
-                <span>Maximum/target vertical resolution used during optimization. Default is 2400 px.</span>
-              </div>
-              <div class="how">
-                <label class="field seconds">
-                  <span class="sr">Target page height in pixels</span>
-                  <input type="number" bind:value={targetHeightInput} min="500" max="10000" step="100" />
-                </label>
-              </div>
-            </div>
-            <div class="set">
-              <div class="what">
-                <strong>Image Quality (1–100)</strong>
-                <span>Encoder quality controlling visual fidelity vs file size. Default is 90.</span>
-              </div>
-              <div class="how">
-                <label class="field seconds">
-                  <span class="sr">Image quality from 1 to 100</span>
-                  <input type="number" bind:value={imageQualityInput} min="1" max="100" />
-                </label>
-              </div>
-            </div>
-            <div class="set">
-              <div class="what">
-                <strong>Minimum Size Savings Required (%)</strong>
-                <span>Reject an optimized result if it does not save at least this percentage; preserve/use the original instead. Default is 10%.</span>
-              </div>
-              <div class="how">
-                <label class="field seconds">
-                  <span class="sr">Minimum size savings percentage</span>
-                  <input type="number" bind:value={minSavingsPercentInput} min="0" max="99" />
-                </label>
-              </div>
-            </div>
-            <div class="set stack">
-              <div class="what">
-                <strong>Optimizer Executable Path (Optional Override)</strong>
-                <span>
-                  Defaults to the bundled optimizer inside the Mango container (<code>/opt/mango/bin/RustyLibraryShrinker</code>).
-                  {#if bundledOptimizerPresent}
-                    <strong class="text-spot">Bundled optimizer available.</strong>
-                  {/if}
-                </span>
-              </div>
-              <div class="how wide">
-                <label class="field grow">
-                  <input
-                    type="text"
-                    bind:value={optimizerBinInput}
-                    placeholder={resolvedOptimizerBin ? `${resolvedOptimizerBin} (detected)` : '/opt/mango/bin/RustyLibraryShrinker (bundled default)'}
-                    autocomplete="off"
-                  />
-                </label>
-              </div>
-              {#if optimizerStatus}
-                <div class="path-status-row">
-                  <span class="status-badge status-{optimizerStatus.code}">
-                    {#if optimizerStatus.code === 'valid'}
-                      ✓ Operational ({optimizerStatus.version ?? 'Executable'} — {optimizerStatus.source === 'bundled' ? 'bundled' : optimizerStatus.source === 'path' ? 'system PATH' : 'custom override'}{optimizerStatus.detected_architecture ? ` [${optimizerStatus.detected_architecture}]` : ''})
-                    {:else if optimizerStatus.code === 'missing'}
-                      ✗ Not found ({optimizerStatus.source === 'custom' ? 'custom path' : 'bundled optimizer'})
-                    {:else if optimizerStatus.code === 'not_a_file'}
-                      ✗ Not a file
-                    {:else if optimizerStatus.code === 'not_executable'}
-                      ✗ Not executable by Mango runtime
-                    {:else if optimizerStatus.code === 'failed'}
-                      ✗ Invocation test failed
-                    {:else}
-                      Not configured
-                    {/if}
-                  </span>
-                  {#if optimizerStatus.code === 'valid'}
-                    <span class="status-msg muted">Architecture: {optimizerStatus.detected_architecture ?? 'unknown'} • Verified operational: {optimizerStatus.is_operational ? 'Yes' : 'No'}</span>
-                  {:else if optimizerStatus.message}
-                    <span class="status-msg">{optimizerStatus.message}</span>
-                  {/if}
-                </div>
-              {/if}
-            </div>
-          </section>
-        {/if}
-
-        {#if pipelineFilter === 'all' || pipelineFilter === 'providers'}
+        {#if pipelineFilter === 'providers'}
           <section class="card">
             <h3>TorBox Download Backend</h3>
             <div class="set">
@@ -3276,9 +3142,40 @@
               </div>
             </div>
           </section>
-        {/if}
+          <section class="card">
+            <h3>Acquisition Sources & Health</h3>
+            <span class="muted">Operational health, discovery capabilities, and uploader reliability across configured acquisition providers.</span>
 
-        {#if pipelineFilter === 'all' || pipelineFilter === 'automation'}
+            <div class="sources-health-list">
+              {#each sourceHealthReports as src (src.sourceId)}
+                <div class="source-health-card">
+                  <div class="source-health-header">
+                    <strong>{src.name}</strong>
+                    <span class="status-badge status-{src.status === 'healthy' ? 'valid' : src.status === 'degraded' ? 'not_configured' : 'failed'}">
+                      {src.status.toUpperCase()}
+                    </span>
+                  </div>
+                  <div class="source-health-meta">
+                    <span>Volumes: <strong>{src.supportsVolumes ? 'Yes' : 'No'}</strong></span>
+                    <span>Collections: <strong>{src.supportsCollections ? 'Yes' : 'No'}</strong></span>
+                    <span>Chapters: <strong>{src.supportsChapters ? 'Yes' : 'No'}</strong></span>
+                    <span>Backend: <strong>{src.requiresExternalBackend ? 'TorBox External' : 'Internal Reader'}</strong></span>
+                    {#if src.lastResponseTimeMs}
+                      <span>Avg Ping: <strong>{src.lastResponseTimeMs}ms</strong></span>
+                    {/if}
+                    {#if src.lastSuccessAt}
+                      <span>Last Success: <strong>{ago(src.lastSuccessAt * 1000)}</strong></span>
+                    {/if}
+                  </div>
+                  {#if src.lastError}
+                    <div class="event-error" style="margin-top: 0.5rem;">{src.lastError}</div>
+                  {/if}
+                </div>
+              {/each}
+            </div>
+          </section>
+        {/if}
+        {#if pipelineFilter === 'automation'}
           <section class="card">
             <h3>Acquisition Operating Mode & Automation</h3>
             <span class="muted">
@@ -3386,7 +3283,7 @@
               <div class="what">
                 <strong>Acquisition Recommendation Scope</strong>
                 <span>
-                  Control which manga are eligible for Activity "Needs Attention" recommendations and automatic acquisition.
+                  Control which manga are eligible for Activity reviews recommendations and automatic acquisition.
                 </span>
               </div>
               <div class="how">
@@ -3496,7 +3393,8 @@
               </span>
             </div>
           </section>
-
+        {/if}
+        {#if pipelineFilter === 'profiles'}
           <section class="card">
             <div class="card-header-flex">
               <div>
@@ -3582,61 +3480,25 @@
           </section>
         {/if}
 
-        {#if pipelineFilter === 'all' || pipelineFilter === 'providers'}
-          <section class="card">
-            <h3>Acquisition Sources & Health</h3>
-            <span class="muted">Operational health, discovery capabilities, and uploader reliability across configured acquisition providers.</span>
-
-            <div class="sources-health-list">
-              {#each sourceHealthReports as src (src.sourceId)}
-                <div class="source-health-card">
-                  <div class="source-health-header">
-                    <strong>{src.name}</strong>
-                    <span class="status-badge status-{src.status === 'healthy' ? 'valid' : src.status === 'degraded' ? 'not_configured' : 'failed'}">
-                      {src.status.toUpperCase()}
-                    </span>
-                  </div>
-                  <div class="source-health-meta">
-                    <span>Volumes: <strong>{src.supportsVolumes ? 'Yes' : 'No'}</strong></span>
-                    <span>Collections: <strong>{src.supportsCollections ? 'Yes' : 'No'}</strong></span>
-                    <span>Chapters: <strong>{src.supportsChapters ? 'Yes' : 'No'}</strong></span>
-                    <span>Backend: <strong>{src.requiresExternalBackend ? 'TorBox External' : 'Internal Reader'}</strong></span>
-                    {#if src.lastResponseTimeMs}
-                      <span>Avg Ping: <strong>{src.lastResponseTimeMs}ms</strong></span>
-                    {/if}
-                    {#if src.lastSuccessAt}
-                      <span>Last Success: <strong>{ago(src.lastSuccessAt * 1000)}</strong></span>
-                    {/if}
-                  </div>
-                  {#if src.lastError}
-                    <div class="event-error" style="margin-top: 0.5rem;">{src.lastError}</div>
-                  {/if}
-                </div>
-              {/each}
-            </div>
-          </section>
-        {/if}
-
-        {#if pipelineFilter === 'all' || pipelineFilter === 'paths' || pipelineFilter === 'metadata' || pipelineFilter === 'providers' || pipelineFilter === 'automation'}
+        {#if ['komga', 'publication', 'metadata', 'providers', 'automation'].includes(pipelineFilter ?? '')}
           <div class="action-bar">
-            <button class="btn spot" onclick={savePipeline} disabled={pipelineSaving}>
+            <button class="btn spot" onclick={savePipeline} disabled={!configReady || pipelineLoading || pipelineSaving}>
               <Icon name="check" size={18} />
-              {pipelineSaving ? 'Saving…' : 'Save Pipeline Settings'}
+              {pipelineSaving ? 'Saving…' : 'Save ' + selected.label}
             </button>
-            <button class="btn" onclick={loadPipeline} disabled={pipelineLoading}>
+            <button class="btn" onclick={loadPipeline} disabled={pipelineLoading || pipelineSaving}>
               <Icon name="refresh" size={18} />
               Refresh
             </button>
           </div>
         {/if}
-
-        {#if pipelineFilter === 'all' || pipelineFilter === 'maintenance'}
-          <!-- Library Metadata Normalization & Maintenance -->
+        {#if pipelineFilter === 'maintenance'}
+          <!-- Compare book metadata -->
           <section class="card">
             <div class="card-header-row">
               <div>
-                <h3>Library Metadata Normalization & Maintenance</h3>
-                <span class="muted">Safe, dry-run-first metadata inspection and atomic ComicInfo.xml normalization for existing library CBZs</span>
+                <h3>Compare book metadata</h3>
+                <span class="muted">Preview MangaBaka changes to ComicInfo.xml. Books stay unchanged until you approve a correction.</span>
               </div>
             </div>
 
@@ -3644,8 +3506,8 @@
               <div class="what">
                 {#if targetSeries}
                   <strong>Single series · English library</strong>
-                  <span>Komga ID {targetSeries} · Run a fresh comparison, then select individual books to correct.</span>
-                  <a href="#/settings/maintenance">Leave single-series review</a>
+                  <span>Select individual books after comparing their metadata.</span>
+                  {#if !section}<a href="#/settings/maintenance">Leave single-series review</a>{/if}
                 {:else}
                 <strong>Select Komga Library</strong>
                 <span>Choose a library for DRY RUN. Comics and Chinese libraries are skipped; only identifiable English Manga libraries are eligible.</span>
@@ -3659,13 +3521,14 @@
                     {#if komgaLibraries.length > 0}
                       {#each komgaLibraries as lib}
                         <option value={lib.id}>
-                          {lib.name} ({lib.root}) — policy checked by server
+                          {lib.name} — policy checked by server
                         </option>
                       {/each}
                     {:else}
-                      <option value="" disabled>Discover Komga libraries in Pipeline settings first</option>
+                      <option value="" disabled>Choose Discover libraries to load Komga</option>
                     {/if}
                   </select>
+                  <button class="btn" disabled={!configReady || discoveringKomgaLibraries} onclick={discoverKomgaLibraries}>Discover libraries</button>
                   {/if}
                   <button
                     class="btn spot"
@@ -3673,7 +3536,7 @@
                     disabled={!analysisLibrary || maintenanceAnalyzing || maintenanceNormalizing}
                   >
                     <Icon name={maintenanceAnalyzing ? 'spinner' : 'search'} size={16} />
-                    {maintenanceAnalyzing ? 'Analyzing…' : 'Run Dry-Run Analysis'}
+                    {maintenanceAnalyzing ? 'Analyzing…' : 'Preview changes'}
                   </button>
                 </div>
               </div>
@@ -3815,6 +3678,7 @@
               </div>
             {/if}
 
+            {#if !targetSeries}
             <!-- Normalization Journal & Rollback History -->
             <div class="history-section">
               <div class="history-header">
@@ -3868,13 +3732,15 @@
                 </div>
               {/if}
             </div>
+            {/if}
           </section>
-
+        {/if}
+        {#if pipelineFilter === 'naming'}
           <!-- Library-Wide Manga Naming Standardization & Audit -->
           <section class="card">
             <div class="card-header-row">
               <div>
-                <h3>Library Naming Standardization & Audit</h3>
+                <h3>Review book names</h3>
                 <span class="muted">Read-only audit and approved metadata correction for canonical book titles (Volume 01, Volume 02, etc.)</span>
               </div>
             </div>
@@ -3891,10 +3757,11 @@
                     <option value="">Default English library</option>
                     {#if komgaLibraries.length > 0}
                       {#each komgaLibraries as lib}
-                        <option value={lib.id}>{lib.name} ({lib.root})</option>
+                        <option value={lib.id}>{lib.name}</option>
                       {/each}
                     {/if}
                   </select>
+                  <button class="btn" disabled={!configReady || discoveringKomgaLibraries} onclick={discoverKomgaLibraries}>Discover libraries</button>
                   {/if}
                   <button
                     class="btn spot"
@@ -3916,7 +3783,7 @@
 
             {#if namingReport}
               <p class="muted">READ-ONLY AUDIT — {namingReport.totalBooks} books across {namingReport.totalSeries} series inspected. No files modified.</p>
-              
+
               <!-- Metric Badges -->
               <div class="analysis-summary-grid">
                 <div class="summary-metric-card">
@@ -4048,6 +3915,7 @@
               </div>
             {/if}
 
+            {#if !targetSeries}
             <!-- Naming Correction Backups / Rollback Section -->
             <div class="set stack" style="margin-top: 1.5rem;">
               <div class="what">
@@ -4088,12 +3956,14 @@
                 {/if}
               </div>
             </div>
+            {/if}
           </section>
-
+        {/if}
+        {#if pipelineFilter === 'diagnostics'}
           <section class="card">
             <div class="card-header-row">
               <div>
-                <h3>Library Integrity & Diagnostics Audit</h3>
+                <h3>Library integrity</h3>
                 <p class="muted font-small">Comprehensive sanity audit across tracker mappings, MangaBaka identities, Komga physical ownership, duplicate records, outbox queue, and auto-acquire states.</p>
               </div>
               <button class="btn small" onclick={runIntegrityAudit} disabled={integrityLoading}>
@@ -4333,14 +4203,114 @@
               {/if}
             {/if}
           </section>
-        {/if}
+          <!-- LIBRARY DUPLICATES & OVERLAPS (M8.6) -->
+          <section class="card">
+            <div class="card-header-row">
+              <h3>Library Duplicate Detection & Overlaps</h3>
+              <button class="btn small" onclick={loadDuplicates} disabled={duplicatesLoading}>
+                {#if duplicatesLoading}
+                  <span class="spin"><Icon name="spinner" size={14} stroke={3} /></span> Scanning…
+                {:else}
+                  <Icon name="search" size={14} /> Scan Duplicates
+                {/if}
+              </button>
+            </div>
 
-        {#if pipelineFilter === 'all' || pipelineFilter === 'diagnostics'}
+            <div class="integrity-summary-banner banner-info">
+              <div class="banner-main">
+                <strong>Zero Auto-Deletion Invariant:</strong>
+                <span> All duplicate resolution recommendations are strictly non-destructive previews and require manual review. Canonical media files are never automatically pruned.</span>
+              </div>
+            </div>
+
+            {#if duplicatesError}
+              <Notice error={duplicatesError} />
+            {/if}
+
+            {#if duplicatesReport}
+              <div class="analysis-summary-grid">
+                <div class="metric-card">
+                  <span class="metric-val">{duplicatesReport.totalDuplicateGroups}</span>
+                  <span class="metric-lbl">Total Issues</span>
+                </div>
+                <div class="metric-card metric-matched">
+                  <span class="metric-val">{duplicatesReport.exactDuplicatesCount}</span>
+                  <span class="metric-lbl">Exact Hash Duplicates</span>
+                </div>
+                <div class="metric-card metric-update">
+                  <span class="metric-val">{duplicatesReport.semanticDuplicatesCount}</span>
+                  <span class="metric-lbl">Semantic Duplicates</span>
+                </div>
+                <div class="metric-card metric-already">
+                  <span class="metric-val">{duplicatesReport.chapterVolumeOverlapsCount}</span>
+                  <span class="metric-lbl">Chapter Overlaps</span>
+                </div>
+                <div class="metric-card">
+                  <span class="metric-val">{sized(duplicatesReport.potentialReclaimableBytes)}</span>
+                  <span class="metric-lbl">Reclaimable Space</span>
+                </div>
+              </div>
+
+              {#if duplicatesReport.groups.length === 0}
+                <div class="empty-state">
+                  No duplicate archives or chapter overlaps detected in your library.
+                </div>
+              {:else}
+                <div class="duplicates-groups-list">
+                  {#each duplicatesReport.groups as group}
+                    <div class="diagnostic-card">
+                      <div class="diag-header-row">
+                        <div class="diag-title-area">
+                          <span class="pill-badge">{group.groupType.replace(/_/g, ' ')}</span>
+                          <strong>{group.seriesTitle}</strong>
+                          {#if group.volumeNumber != null}
+                            <span class="vol-tag">Vol {group.volumeNumber}</span>
+                          {/if}
+                          {#if group.potentialReclaimableBytes > 0}
+                            <span class="muted font-small">({sized(group.potentialReclaimableBytes)} reclaimable)</span>
+                          {/if}
+                        </div>
+                      </div>
+
+                      <div class="candidate-preview-bar">
+                        <Icon name="check" size={14} />
+                        <span>{group.resolutionRecommendation}</span>
+                      </div>
+
+                      {#if group.items && group.items.length > 0}
+                        <div class="items-preview-list">
+                          {#each group.items as item}
+                            <div class="item-preview-row">
+                              <div class="item-name-block">
+                                {#if item.itemId === group.recommendedKeepId}
+                                  <span class="pill-badge active">KEEP (RECOMMENDED)</span>
+                                {:else}
+                                  <span class="pill-badge paused">DUPLICATE</span>
+                                {/if}
+                                <span class="font-small"><code>{item.fileName}</code></span>
+                              </div>
+                              <div class="item-meta-block font-small muted">
+                                <span>{item.format}</span>
+                                {#if item.isDigital}<span>Digital</span>{/if}
+                                <span>{sized(item.sizeBytes)}</span>
+                              </div>
+                            </div>
+                          {/each}
+                        </div>
+                      {/if}
+                    </div>
+                  {/each}
+                </div>
+              {/if}
+            {/if}
+          </section>
+        {/if}
+        {#if pipelineFilter === 'storage'}
           <!-- Staging Storage Hygiene & Cleanup Manifest (M7.1) -->
           <section class="card">
             <div class="card-header-row">
               <div>
-                <h3>Staging Storage Hygiene & Cleanup Preview</h3>
+                <h3>Review staging files</h3>
                 <span class="muted font-small">Safety-first inventory and preview manifest for staged/downloaded manga archives. Real deletion is strictly preview-only in M7.</span>
               </div>
               <div class="left-actions">
@@ -4461,7 +4431,8 @@
               {/if}
             {/if}
           </section>
-
+        {/if}
+        {#if pipelineFilter === 'publication'}
           <!-- IMAGE OPTIMIZER STATUS (M8.6) -->
           <section class="card">
             <div class="card-header-row">
@@ -4494,109 +4465,6 @@
               <p class="muted">Click "Refresh Status" to probe RustyLibraryShrinker installation and capabilities.</p>
             {/if}
           </section>
-
-          <!-- LIBRARY DUPLICATES & OVERLAPS (M8.6) -->
-          <section class="card">
-            <div class="card-header-row">
-              <h3>Library Duplicate Detection & Overlaps</h3>
-              <button class="btn small" onclick={loadDuplicates} disabled={duplicatesLoading}>
-                {#if duplicatesLoading}
-                  <span class="spin"><Icon name="spinner" size={14} stroke={3} /></span> Scanning…
-                {:else}
-                  <Icon name="search" size={14} /> Scan Duplicates
-                {/if}
-              </button>
-            </div>
-
-            <div class="integrity-summary-banner banner-info">
-              <div class="banner-main">
-                <strong>Zero Auto-Deletion Invariant:</strong>
-                <span> All duplicate resolution recommendations are strictly non-destructive previews and require manual review. Canonical media files are never automatically pruned.</span>
-              </div>
-            </div>
-
-            {#if duplicatesError}
-              <Notice error={duplicatesError} />
-            {/if}
-
-            {#if duplicatesReport}
-              <div class="analysis-summary-grid">
-                <div class="metric-card">
-                  <span class="metric-val">{duplicatesReport.totalDuplicateGroups}</span>
-                  <span class="metric-lbl">Total Issues</span>
-                </div>
-                <div class="metric-card metric-matched">
-                  <span class="metric-val">{duplicatesReport.exactDuplicatesCount}</span>
-                  <span class="metric-lbl">Exact Hash Duplicates</span>
-                </div>
-                <div class="metric-card metric-update">
-                  <span class="metric-val">{duplicatesReport.semanticDuplicatesCount}</span>
-                  <span class="metric-lbl">Semantic Duplicates</span>
-                </div>
-                <div class="metric-card metric-already">
-                  <span class="metric-val">{duplicatesReport.chapterVolumeOverlapsCount}</span>
-                  <span class="metric-lbl">Chapter Overlaps</span>
-                </div>
-                <div class="metric-card">
-                  <span class="metric-val">{sized(duplicatesReport.potentialReclaimableBytes)}</span>
-                  <span class="metric-lbl">Reclaimable Space</span>
-                </div>
-              </div>
-
-              {#if duplicatesReport.groups.length === 0}
-                <div class="empty-state">
-                  No duplicate archives or chapter overlaps detected in your library.
-                </div>
-              {:else}
-                <div class="duplicates-groups-list">
-                  {#each duplicatesReport.groups as group}
-                    <div class="diagnostic-card">
-                      <div class="diag-header-row">
-                        <div class="diag-title-area">
-                          <span class="pill-badge">{group.groupType.replace(/_/g, ' ')}</span>
-                          <strong>{group.seriesTitle}</strong>
-                          {#if group.volumeNumber != null}
-                            <span class="vol-tag">Vol {group.volumeNumber}</span>
-                          {/if}
-                          {#if group.potentialReclaimableBytes > 0}
-                            <span class="muted font-small">({sized(group.potentialReclaimableBytes)} reclaimable)</span>
-                          {/if}
-                        </div>
-                      </div>
-
-                      <div class="candidate-preview-bar">
-                        <Icon name="check" size={14} />
-                        <span>{group.resolutionRecommendation}</span>
-                      </div>
-
-                      {#if group.items && group.items.length > 0}
-                        <div class="items-preview-list">
-                          {#each group.items as item}
-                            <div class="item-preview-row">
-                              <div class="item-name-block">
-                                {#if item.itemId === group.recommendedKeepId}
-                                  <span class="pill-badge active">KEEP (RECOMMENDED)</span>
-                                {:else}
-                                  <span class="pill-badge paused">DUPLICATE</span>
-                                {/if}
-                                <span class="font-small"><code>{item.fileName}</code></span>
-                              </div>
-                              <div class="item-meta-block font-small muted">
-                                <span>{item.format}</span>
-                                {#if item.isDigital}<span>Digital</span>{/if}
-                                <span>{sized(item.sizeBytes)}</span>
-                              </div>
-                            </div>
-                          {/each}
-                        </div>
-                      {/if}
-                    </div>
-                  {/each}
-                </div>
-              {/if}
-            {/if}
-          </section>
-
           <section class="card">
             <h3>Recent Pipeline Activity</h3>
             {#if pipelineEvents.length === 0}
@@ -5671,82 +5539,13 @@
 {/if}
 
 <style>
-  .head-left {
-    display: flex;
-    align-items: baseline;
-    gap: 20px;
-    flex-wrap: wrap;
-    margin-bottom: 8px;
-  }
 
-  .category-switcher {
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    flex-wrap: wrap;
-  }
-
-  .pipeline-section-bar {
-    position: sticky;
-    top: 0;
-    z-index: 10;
-    background: var(--paper);
-    padding: 8px 0;
-    margin-bottom: 16px;
-    border-bottom: 2px solid var(--ink);
-  }
-
-  .layout {
-    display: grid;
-    grid-template-columns: 220px minmax(0, 1fr);
-    align-items: start;
-    gap: 36px;
-  }
-
-  /* ---------- the groups ---------- */
-
-  .rail {
-    position: sticky;
-    top: 16px;
-    display: flex;
-    flex-direction: column;
-    border: 3px solid var(--ink);
-    background: var(--surface);
-    box-shadow: var(--sh-5);
-  }
-
-  .rail a {
-    display: flex;
-    flex: none;
-    align-items: center;
-    gap: 10px;
-    min-height: 48px;
-    padding: 0 14px;
-    border-bottom: 2px solid var(--ink);
-    font-size: 13px;
-    font-weight: 900;
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
-    white-space: nowrap;
-  }
-
-  .rail a:last-child {
-    border-bottom: 0;
-  }
-
-  .rail a[aria-current='page'] {
-    background: var(--ink);
-    color: var(--paper);
-  }
-
-  .rail a:focus-visible {
-    outline-offset: -5px;
-  }
-
-  .rail .tag {
-    margin-left: auto;
-  }
-
+  .settings-heading { margin: 0 0 1.25rem; font-size: 1.9rem; }
+  .layout { display: grid; grid-template-columns: 14rem minmax(0, 1fr); gap: 2rem; align-items: start; }
+  .embedded { width: 100%; min-width: 0; }
+  .pane, .pane .card, .pane .what, .pane .how { min-width: 0; overflow-wrap: anywhere; }
+  .pane :global(input), .pane :global(select) { max-width: 100%; }
+  .pane .card-header-row, .pane .card-actions { flex-wrap: wrap; }
   .pane {
     display: flex;
     flex-direction: column;
@@ -6032,15 +5831,6 @@
       gap: 20px;
     }
 
-    .rail {
-      top: var(--safe-top);
-      z-index: 2;
-      flex-direction: row;
-      overflow-x: auto;
-      box-shadow: none;
-      scrollbar-width: none;
-    }
-
     /* A row of choices takes the whole line, each choice an equal share of it. */
     .how:has(> .seg) {
       flex: 1 1 100%;
@@ -6060,14 +5850,6 @@
       border-right: 0;
     }
 
-    .rail a {
-      border-right: 2px solid var(--ink);
-      border-bottom: 0;
-    }
-
-    .rail a:last-child {
-      border-right: 0;
-    }
   }
 
   .action-bar {

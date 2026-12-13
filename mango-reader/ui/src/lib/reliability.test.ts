@@ -1152,12 +1152,14 @@ describe('first-class volume acquisition & release semantics', () => {
       route.path = '/settings/pipeline';
 
       const res = render(Settings);
-      expect(res.html).toContain('PIPELINE');
-      expect(res.html).toContain('Acquisition Pipeline');
       expect(res.html).toContain('Permanent Library Paths');
       expect(res.html).toContain('Validate Paths');
-      expect(res.html).toContain('MangaBaka Metadata Enrichment');
-      expect(res.html).toContain('Komga Server Integration');
+      expect(res.html).not.toContain('Komga Server Integration');
+      route.path = '/settings/komga';
+      expect(render(Settings).html).toContain('Komga Server Integration');
+      route.path = '/settings/mangabaka';
+      expect(render(Settings).html).toContain('MangaBaka Metadata Enrichment');
+      route.path = '/settings/pipeline';
       expect(res.html).toContain('Image Optimization');
       expect(res.html).toContain('Target Page Height');
       expect(res.html).toContain('Image Quality');

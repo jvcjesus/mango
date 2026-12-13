@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { session } from "../lib/session.svelte";
+  import ToolLink from '../lib/ToolLink.svelte';
   import {
     get,
     message,
@@ -1314,10 +1316,12 @@
         <div class="operations-links-card">
           <h3 class="display sub-title">STORAGE & RELEASE CONTROLS</h3>
           <div class="links-row">
-            <a class="btn" href="#/settings/storage">
+            {#if session.admin}
+            <ToolLink class="btn" tool="storage">
               <Icon name="sliders" size={16} />
               Staging storage
-            </a>
+            </ToolLink>
+            {/if}
             <a class="btn" href="#/releases">
               <Icon name="bell" size={16} />
               Release calendar

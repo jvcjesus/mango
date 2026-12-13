@@ -1,6 +1,8 @@
 <script lang="ts">
+  import Settings from "../routes/Settings.svelte";
+  import ToolLink from './ToolLink.svelte';
   import { onMount } from 'svelte';
-  import { get, message, runLibraryDryRun, setManualSyncMapping, type SeriesNormalizationItem, type SyncTarget, type TrackerMapping } from './api';
+  import { get, message, setManualSyncMapping, type SyncTarget, type TrackerMapping } from './api';
   import { canPlan, resolved, type IndexedBook, type LibraryRow } from './collection';
   import { confirm } from './confirm.svelte';
   import { planTitleMissingContent, type AcquisitionPlan } from './api';
@@ -20,9 +22,6 @@
   let loading = $state(false);
   let problem = $state('');
   let issuesOnly = $state(false);
-  let preview = $state<SeriesNormalizationItem>();
-  let previewBusy = $state(false);
-  let previewError = $state('');
   let plan = $state<AcquisitionPlan>();
   let planProblem = $state('');
   async function planGaps() {
@@ -60,17 +59,6 @@
     finally { loading = false; }
   }
 
-  async function compare() {
-    if (!row.libraryId || row.language !== 'English' || previewBusy) return;
-    previewBusy = true;
-    previewError = '';
-    try {
-      const result = await runLibraryDryRun(row.libraryId, row.id);
-      preview = result.series.find(s => s.komgaSeriesId === row.id && s.libraryId === row.libraryId);
-      if (!preview) previewError = 'No matching preview returned. Check the library paths in Maintenance.';
-    } catch { previewError = 'Preview unavailable. Check the Komga, staging and MangaBaka settings.'; }
-    finally { previewBusy = false; }
-  }
 
   async function saveMapping(event: SubmitEvent) {
     event.preventDefault();
@@ -83,7 +71,6 @@
       if (!await confirm({title: 'Save tracker match?', message: 'Link ' + row.title + ' to ' + label(target) + ' #' + id + '? Future syncs will use this ID. This does not update reading progress.', confirmText: 'Save match'})) return;
       const saved = await setManualSyncMapping({komgaSeriesId: row.id, tracker: target,
         trackerId: id, editionId: target === 'mangabaka' ? edition.trim() || null : null});
-      preview = undefined;
       plan = undefined;
       updated(saved);
       editing = undefined;
@@ -94,9 +81,9 @@
 
 <div class="series-tools">
   <div class="switches">
-    {#each ['Books', 'Trackers', ...(row.language === 'English' && row.libraryId ? ['Compare metadata'] : [])] as name}
-      <button class="btn pill" class:spot={tab === name} aria-expanded={tab === name}
-        onclick={() => { tab = tab === name ? '' : name; if (tab === 'Books' && !books.length) void loadBooks(); }}>{name}</button>
+    {#each ['Books', 'Trackers', ...(row.language === 'English' && row.libraryId ? ['Metadata', 'Book names'] : [])] as name}
+      <button class="btn pill" class:spot={tab === name} aria-pressed={tab === name}
+        onclick={() => { tab = name; if (tab === 'Books' && !books.length) void loadBooks(); }}>{name}</button>
     {/each}
   </div>
   {#if tab === 'Books'}
@@ -122,9 +109,6 @@
         {#if row.check?.mangaId}<button class="btn" disabled={checking} onclick={recheck}>Recheck volumes</button>{/if}
         {#if ready}<button class="btn spot" disabled={planning} onclick={planGaps}>{planning ? 'Checking sources…' : 'Preview missing volumes'}</button>
         {:else if row.check?.missingVolumes?.length}<p>Verify the edition, tracker match and volume numbers before planning.</p>{/if}
-        {#if row.language === 'English'}
-          <a href="#/settings/maintenance?series={encodeURIComponent(row.id)}">Review naming in Maintenance</a>
-        {/if}
       </div>
       {#if planProblem}<p role="alert">{planProblem}</p>{/if}
       {#if plan && ready}
@@ -160,26 +144,11 @@
       {/if}
       {#if mappingError}<p role="alert">{mappingError}</p>{/if}
     {:else}<p>Tracker matches unavailable.</p>{/if}
-    <a href="#/settings/trackers">Progress sync and history</a>
-  {:else if tab === 'Compare metadata'}
-    <p>Compare existing ComicInfo with MangaBaka. This saves a local preview and leaves the books unchanged.</p>
-    <div class="switches">
-      <button class="btn" disabled={previewBusy} onclick={compare}>{previewBusy ? 'Comparing…' : 'Preview changes'}</button>
-      <a href="#/settings/maintenance?series={encodeURIComponent(row.id)}">Review corrections for this series</a>
-    </div>
-    {#if previewError}<p role="alert">{previewError}</p>{/if}
-    {#if preview}
-      {#if preview.mangabakaId}<p>Matched MangaBaka #{preview.mangabakaId}</p>{/if}
-      <p role="status">{preview.needsUpdateCount} of {preview.totalBooks} books need changes · {preview.reason}</p>
-      {#each preview.books.filter(b => b.diffs.length > 0) as book (book.komgaBookId)}
-        <details>
-          <summary>{book.bookName} · {book.diffs.length} changes</summary>
-          {#each book.diffs as diff}
-            <p><strong>{diff.field}</strong> · {diff.current || 'Empty'} → {diff.proposed || 'Empty'}</p>
-          {/each}
-        </details>
-      {/each}
-    {/if}
+    <ToolLink tool="trackers">Progress sync and history</ToolLink>
+  {:else}
+    {#key tab}
+      <Settings section={tab === "Metadata" ? "maintenance" : "naming"} seriesId={row.id} />
+    {/key}
   {/if}
 </div>
 <style>
@@ -192,5 +161,4 @@
   span, p { color: var(--muted); }
   a { text-decoration: underline; }
   input:not([type=checkbox]) { color: var(--ink); background: var(--surface); border: 1px solid var(--line); padding: .55rem; max-width: 100%; }
-  summary { cursor: pointer; padding-block: .4rem; }
 </style>

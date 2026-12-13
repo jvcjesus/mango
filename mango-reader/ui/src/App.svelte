@@ -1,4 +1,6 @@
 <script lang="ts">
+  import SettingsPanel from './lib/SettingsPanel.svelte';
+  import { settingFor } from './lib/settingsNav';
   import Collection from './routes/Collection.svelte';
   import { display } from './lib/display.svelte';
   import Icon, { type IconName } from './lib/Icon.svelte';
@@ -41,6 +43,14 @@
 
   const parts = $derived(route.path.split('/').filter(Boolean));
   const area = $derived(parts[0] ?? '');
+  const context = $derived(NAV.find(item => item.under.includes(area)));
+  const panel = $derived.by(() => {
+    const key = route.query.get('tool');
+    if (!session.signedIn || !session.admin || !context || !key ||
+      !['komga', 'trackers', 'notifications', 'storage', 'maintenance', 'matches', 'diagnostics', 'automation', 'providers'].includes(key)) return null;
+    return settingFor(key, session.admin);
+  });
+
   // On a narrow screen the menu is a row of tabs along the bottom, under the thumb.
   const tabbed = $derived(display.tabs);
   // There a title is a screen of its own: it brings its own way back, and the menu makes room for its buttons.
@@ -66,6 +76,7 @@
   }
 
   function handleGlobalKeydown(e: KeyboardEvent) {
+    if (panel) return;
     const target = e.target as HTMLElement | null;
     const inInput = target && (
       target.tagName === 'INPUT' ||
@@ -116,7 +127,7 @@
     <Reader id={Number(parts[1])} />
   {/key}
 {:else}
-  <div class="shell" class:tabbed={tabbed && !pushed}>
+  <div class="shell" inert={!!panel} class:tabbed={tabbed && !pushed}>
     {#if !pushed}
       <header class="top">
         <div class="top-inner">
@@ -150,20 +161,12 @@
       </header>
     {/if}
 
-    {#if !pushed && ['title','manga','extension','source','search','settings'].includes(area)}
+    {#if !pushed && ['title','manga','extension','source','search'].includes(area)}
       <nav class="breadcrumbs-bar" aria-label="Breadcrumbs">
         <div class="breadcrumbs-inner">
           <a href="#/" class="bc-link"><Icon name="grid" size={13} /> Library</a>
           <span class="bc-sep" aria-hidden="true">/</span>
-          {#if area === 'settings'}
-            {#if parts[1]}
-              <a href="#/settings" class="bc-link">Settings</a>
-              <span class="bc-sep" aria-hidden="true">/</span>
-              <span class="bc-current" aria-current="page">{parts[1].charAt(0).toUpperCase() + parts[1].slice(1)}</span>
-            {:else}
-              <span class="bc-current" aria-current="page">Settings</span>
-            {/if}
-          {:else if (area === 'title' || area === 'manga') && parts[1]}
+          {#if (area === 'title' || area === 'manga') && parts[1]}
             <span class="bc-current" aria-current="page">Series</span>
           {:else if area === 'source' && parts[1]}
             <a href="#/browse" class="bc-link">Discover</a>
@@ -204,7 +207,7 @@
       {:else if area === 'history'}
         <History />
       {:else if area === 'settings'}
-        <Settings />
+        {#key route.path}<Settings />{/key}
       {:else if area === 'import'}
         <Import />
       {:else if area === 'search'}
@@ -248,6 +251,9 @@
       </nav>
     {/if}
   </div>
+  {#if panel && context}
+    {#key panel.key}<SettingsPanel entry={panel} origin={context.label} />{/key}
+  {/if}
 {/if}
 
 {#if tour.open && session.signedIn && area !== 'read'}
