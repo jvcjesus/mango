@@ -605,6 +605,7 @@
   let pipelineEvents = $state<PipelineEvent[]>([]);
   let pipelineLoading = $state(false);
   let pipelineSaving = $state(false);
+  let savedAt = $state('');
   let validatingPaths = $state(false);
   let pipelineError = $state<string | null>(null);
   let mangabakaTesting = $state(false);
@@ -1299,7 +1300,6 @@
         }
       }
       if (!targetSeries) selectedNamingBookIds = safeIds;
-      toast.success(`Naming audit complete: ${namingReport.totalBooks} books analyzed.`);
       await loadNamingBackups();
     } catch (e: any) {
       if (request === namingVersion) namingError = e?.message || 'Failed to execute naming audit.';
@@ -1717,6 +1717,7 @@
   async function savePipeline() {
     if (!configReady || pipelineLoading || pipelineSaving) return;
     pipelineSaving = true;
+    savedAt = '';
     pipelineError = null;
     try {
       const patch: PipelineConfig = { ...pipeline };
@@ -1759,7 +1760,7 @@
           volumeOrderingPolicy: volumeOrderingPolicyInput,
         });
       } else await send('PUT', '/pipeline/config', patch);
-      toast.success(selected.label + ' settings saved');
+      savedAt = new Date().toLocaleTimeString();
       await loadPipeline();
     } catch (e) {
       pipelineError = message(e);
@@ -3490,6 +3491,7 @@
               <Icon name="refresh" size={18} />
               Refresh
             </button>
+            <span role="status">{savedAt ? 'Last saved at ' + savedAt : ''}</span>
           </div>
         {/if}
         {#if pipelineFilter === 'maintenance'}
@@ -3782,7 +3784,7 @@
             {/if}
 
             {#if namingReport}
-              <p class="muted">READ-ONLY AUDIT — {namingReport.totalBooks} books across {namingReport.totalSeries} series inspected. No files modified.</p>
+              <p class="muted" role="status">{namingReport.totalBooks} books across {namingReport.totalSeries} series inspected. No files modified.</p>
 
               <!-- Metric Badges -->
               <div class="analysis-summary-grid">
