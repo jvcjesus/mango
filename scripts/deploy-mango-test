@@ -1,0 +1,8 @@
+#!/bin/sh
+# Shared publisher only. Use after building the image and taking required backups.
+set -eu
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+compose="$here/../../compose.yml"
+"$here/publication-preflight.py" --compose "$compose"
+docker compose -f "$compose" up --no-deps --no-build --pull never --wait --wait-timeout 90 -d mango
+"$here/publication-preflight.py" --compose "$compose"

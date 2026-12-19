@@ -103,6 +103,10 @@ User-reported starting baseline: approximately 314 passing Rust tests, 65 passin
 
 ## Deployment boundaries
 
+**Shared Mango TEST deployment invariant.** Keep English publication writable and aligned with permanent Komga. Keep Chinese canonical media read-only. Preserve SQLite settings, Compose mounts and tracker policies. Use a separate project and database for disposable tests. Never apply the isolation checklist to this shared service.
+
+Before a shared deployment run `scripts/publication-preflight.py` while both services are running. For authorized image rollouts use `scripts/deploy-mango-test` after validation and backups. Stop on failure and investigate drift. Never weaken the expected route to pass the check. See [the deployment invariant](docs/operations/acquisition-recovery.md#deployment-invariant).
+
 Normal implementation tasks operate on the repository only. Unless explicitly authorized by the task, do not deploy, SSH into production, modify canonical media, disable legacy services, mutate real trackers, bulk-normalize a real library, manipulate production databases, or require production secrets. Implementation and live acceptance are separate phases.
 
 ## Roadmap and completion reports

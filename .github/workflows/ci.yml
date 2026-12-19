@@ -32,6 +32,12 @@ jobs:
           cache: npm
           cache-dependency-path: mango-reader/ui/package-lock.json
 
+      - name: Test publication preflight with isolated fixtures
+        run: |
+          python3 -B scripts/test-publication-preflight.py
+          node --test scripts/test-publication-probe.cjs
+          sh -n scripts/deploy-mango-test
+
       - name: Check and build the UI
         working-directory: mango-reader/ui
         run: |

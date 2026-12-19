@@ -1,0 +1,11 @@
+{
+  "mango": "mango-fork-test",
+  "komga": "komga",
+  "data": "/srv/apps/manga/mango-fork-test/data",
+  "english": "/srv/media/manga",
+  "chinese": "/srv/media/manga-chinese",
+  "destination": "/data/local/English",
+  "chinese_destination": "/pipeline-library/Chinese",
+  "reader_root": "/manga",
+  "komga_origin_sha256": "2d8a37672f65468d4cb0235a4bc2c97c461f7547d9a7d80cf51ecb0393e767ab"
+}

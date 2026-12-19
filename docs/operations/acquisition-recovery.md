@@ -48,6 +48,33 @@ Check the service revision and compare the mounts with the intended publication 
 
 Both single-volume and series discovery replace results in a transaction. A provider error preserves the previous references for that provider so outstanding reviews can still resolve their exact selection. Fresh discovery results exclude older failed-provider entries. A later successful refresh can retire stale references. Staged byte counts come from the saved archive even when the in-memory transfer worker still has a zero-byte progress sample.
 
+## Deployment invariant
+
+The shared service named Mango TEST publishes English books into permanent Komga. Preserve this route across upgrades and rollbacks. Use a separate Compose project and database for disposable tests. The [route profile](../../scripts/publication-route.json) records the approved bindings independently of the proposed Compose file.
+
+| Check | Required value |
+| --- | --- |
+| English host storage | `/srv/media/manga` |
+| Mango | `mango-fork-test`, writable bind at `/data/local/English`, UID 10001 and GID 999 |
+| Publication | `pipeline.enabled` enabled, `pipeline.library_dir` set to `/data/local/English`, isolation flag absent |
+| Komga | `komga` reads the same directory at `/manga`. The configured English ID resolves to that available library. Integration and scans stay enabled. |
+| Chinese media | `/srv/media/manga-chinese` mounted read-only at `/data/local/Chinese`. Output stays at `/pipeline-library/Chinese`. |
+| Operational data | Preserve the existing `/data` bind, database, tracker and acquisition preferences. |
+
+Run from the repository root with Python 3, Docker Compose v2, both services running, the candidate image built locally and a local `node:22` image. The default shared Compose file lives one directory above this checkout.
+
+```sh
+scripts/publication-preflight.py
+# Check a proposed file before installing it
+scripts/publication-preflight.py --compose /path/to/proposed-compose.yml
+```
+
+The check renders Compose, inspects live binds, checks runtime permissions and compares directory device and inode. It probes the candidate image without network or media mounts. A read-only SQLite helper checks settings and calls only Komga's authenticated library listing. It verifies the approved endpoint before using the stored key and refuses redirects. It never publishes a book, changes settings, requests a scan or prints credentials. Permission checks do not exercise an actual write or prove sufficient disk space.
+
+After validation and backups use `scripts/deploy-mango-test` for an authorized image rollout. It repeats preflight, updates only Mango using the local image, waits for health and checks again. Failure before rollout blocks recreation. A failed post-check requires investigation and, if needed, rollback to the last working image with the approved route. Direct Compose commands bypass this guard.
+
+Compare any failure with the last working configuration before deploying. Intentional relocation requires independent verification of the new host directory, permissions, Komga endpoint and library ID before updating the profile. The endpoint fingerprint is the SHA-256 of the normalized URL origin without a trailing slash. Never store credentials in the profile. Keep this deployment check outside application startup so reader downtime cannot prevent Mango from starting.
+
 ## Shared publication route
 
 The shared Mango TEST deployment publishes English manga into the permanent Komga library. On 2026-12-12 the deployment was switched to isolation. The pre-isolation checkpoint at `5b1b0a0` captured the working route at 10:33 Eastern. The database snapshot before deploying `7357fd3` at 11:43 Eastern already contained the isolated settings. Commit `5009c7e` documented the change. The Compose file and SQLite settings are external to Git.
