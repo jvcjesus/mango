@@ -35,6 +35,8 @@ async function exercise(browser, width) {
     })),
     'reconciliation/followed': [series],
     'settings/acquisition': {operatingMode: 'normal', autoAcquireDryRun: false},
+    'manga/3/discover-missing': {seriesId:series.seriesId,results:[
+      {candidateCount:1,providerErrors:{}},{candidateCount:0,providerErrors:{nyaa:'offline'}}]},
     'pipeline/config': {enabled: false, komga_library_id: 'en'},
     'manga/3/volumes-manager': {...series, isAuthoritative:true, totalOfficialVolumes:5, ownedCount:2,
       inProgressCount:1, unreleasedCount:1, volumes},
@@ -80,6 +82,9 @@ async function exercise(browser, width) {
   await check('In progress (1)');
   await check('Missing (1)');
   await check('Awaiting processing');
+  await button('Search all volumes');
+  await check('Releases found for 1 of 2 volumes checked. Incomplete results.');
+  assert.deepEqual(writes.pop(),['manga/3/discover-missing',{}]);
   await button('Select available');
   await button('Review downloads (1)');
   await button('Download 1 Volume');

@@ -218,7 +218,14 @@ export function resolveVolumePresentation(input: VolumeDataInputs): VolumePresen
     let canRetryMetadata = false;
     let canRetryKomga = false;
 
-    if (hasMetadataError) {
+    if (!isOwnedInKomga && publishedQueueItem?.state === 'failed' && publishedQueueItem.canRetryKomga) {
+      status = 'attention';
+      statusLabel = 'Saved locally · Komga verification blocked';
+      badgeVariant = 'attention';
+      metadataState = 'waiting_for_komga';
+      metadataLabel = publishedQueueItem.error || 'Check the library folder and Komga connection.';
+      canRetryKomga = publishedQueueItem.failureStage !== 'isolated_publication';
+    } else if (hasMetadataError) {
       status = 'attention';
       statusLabel = 'Media acquired · Metadata needs attention';
       badgeVariant = 'attention';

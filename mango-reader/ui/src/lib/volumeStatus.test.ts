@@ -113,6 +113,15 @@ describe('Normalized Volume Presentation Model', () => {
     expect(pres.physicalLabel).toBe('Validating archive integrity');
   });
 
+  it('shows isolated publication as blocked without offering a new download', () => {
+    const item = {state:'failed', failureStage:'isolated_publication', publishedPath:'/test/v08.cbz',
+      error:'Check the mount', canRetryKomga:true, metadataHandoff:{state:'waiting_komga'}} as Queued;
+    const result = resolveVolumePresentation({volume:8, queuedItems:[item]});
+    expect(result.status).toBe('attention');
+    expect(result.metadataLabel).toBe('Check the mount');
+    expect(result.canRetryKomga || result.canAcquire || result.canRetryDownload).toBe(false);
+  });
+
   it('Case E: Canonical CBZ published + waiting for Komga -> Published / Waiting for Komga', () => {
     const verifyingItem: Queued = {
       chapterId: 104,

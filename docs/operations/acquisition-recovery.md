@@ -47,3 +47,25 @@ Check the service revision and read-only canonical mounts. Stop only Mango TEST,
 ## Provider outages
 
 Both single-volume and series discovery replace results in a transaction. A provider error preserves the previous references for that provider so outstanding reviews can still resolve their exact selection. Fresh discovery results exclude older failed-provider entries. A later successful refresh can retire stale references. Staged byte counts come from the saved archive even when the in-memory transfer worker still has a zero-byte progress sample.
+
+## Publication verification and isolated output
+
+A file written under a writable TEST mount cannot be discovered by scanning a separate read-only canonical tree. Compare the host source of the Mango output bind with the host source of the reader's library bind. The container paths can differ. For example, the same isolated host directory can be mounted as /data/books for Mango and /books for a disposable Komga server. Check the Komga library root with its authenticated library listing and confirm the configured library ID.
+
+Set `MANGO_ISOLATED_PUBLICATION=1` on the shared TEST service while its writable output is outside the configured Komga library. Mango keeps publication enabled if configured, saves the archive, and reports the missing integration under Activity. It skips publication scans and blocks retries against that unrelated library. Leave the canonical mounts read-only. The flag is an explicit deployment decision because a process inside one container cannot reliably infer the bind sources of another.
+
+With a shared test directory and an isolated reader, configure the correct library and remove the flag on that isolated service only. Confirm the exact book URL maps back to the published file. A scan acknowledgement never establishes ownership. Retry Komga for a failed publication, or retry the metadata handoff when present. Automatic verification retries stop after five unsuccessful worker checks. A terminal failure stays stopped across restarts. Inspect file integrity, directory access, library ID and scan activity before manual retry. Preserve the existing published path and any transfer data.
+
+The volume manager's Search all volumes command checks missing and owned volume numbers from the saved reconciliation. Refresh reloads the saved view. Search alone never approves an acquisition. Madokami uses its own filename classifier, including pack and preliminary release rules. Nyaa follows up to five RSS pages and stops on repeated results. A series search preserves saved extension references. Chapter positions cannot establish an official volume inventory.
+
+### Reproducible acceptance
+
+1. Create a temporary reader with no public ports, a private database and a fresh library. Mount only an isolated output folder. Create a separate Mango data directory and configure the reader with a disposable key. Leave tracker writes and automatic acquisition disabled.
+2. Compare known source directories to the inventory search endpoint using a release with an alternate title. Check exact volume numbers and distinct provider IDs. Check that an owned book cannot be queued again.
+3. Authorize one exact real release and watch its progress through the Downloads API. Verify the final archive with unzip, compare byte size and receipt, match the receipt book ID with the reader API and check media analysis is READY. Check the volume manager reports ownership.
+4. Pause the isolated queue and select the exact corresponding releases for previously saved archives. With the sandbox stopped, attach copies of validated retrieved files only where provider IDs agree. Restart, resume, and repeat the book and receipt checks. Restart again to check for duplicate jobs.
+5. Replay a private copy of the operational database against isolated output with the deployment guard active. Check the failed queue records, unverified receipts and absence of tracker writes. Keep evidence from temporary readers separate from canonical ownership.
+
+### Rollback
+
+Stop only the Mango TEST service. Keep the current database and archives safe. Restore the previous Compose file from the private pre-deployment backup, validate the two read-only mounts and start only Mango with docker compose up --no-deps. This release has no schema changes. The old image can resume its previous scan loop. For an operational rollback, first preserve the latest database and compare later downloads with the backup. Restore a database only while stopped, with its original ownership and permissions and without stale WAL files. Never copy test media over canonical books.

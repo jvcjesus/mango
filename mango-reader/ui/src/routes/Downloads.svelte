@@ -228,7 +228,7 @@
         q.metadataHandoff?.state === 'needs_review' ||
         q.metadataHandoff?.state === 'rejected' ||
         q.metadataHandoff?.state === 'unavailable' ||
-        (q.canRetryKomga && !q.metadataHandoff)
+        (q.canRetryKomga && q.state !== 'verifying' && !q.metadataHandoff)
     )
   );
   const totalAttentionCount = $derived(booksNeedingReview.length + attentionQueue.length);
@@ -470,6 +470,12 @@
 
   function describe(entry: Queued): string {
     if (entry.state === 'staged') return [entry.backendType, entry.bytesDownloaded ? formatBytes(entry.bytesDownloaded) : '', 'Downloaded. Resume after enabling publication. Komga has not verified this file.'].filter(Boolean).join(' · ');
+    if (entry.state === 'failed' && entry.error && entry.canRetryKomga) return entry.error;
+    if (entry.state === 'verifying') {
+      const next = entry.retryAt ? Math.ceil((entry.retryAt - Date.now() / 1000) / 60) : 0;
+      const detail = entry.error || 'Checking the saved file against Komga.';
+      return next > 0 ? `${detail} Next check in ${next} min (${entry.attempts}/5).` : detail;
+    }
     if (entry.metadataHandoff) return entry.metadataHandoff.message;
     if (entry.statusMessage) return entry.statusMessage;
     if (entry.isStalled) return 'Transfer stalled — waiting for progress';
@@ -479,7 +485,7 @@
       const maxAtt = entry.maxAttempts ?? 5;
       return `Retrying (Attempt ${att}/${maxAtt})${wait > 0 ? ` in ${wait} min` : ''}`;
     }
-    if (entry.state === 'verifying' || entry.stage === 'verifying') return 'Published locally · Waiting for Komga index scan';
+    if (entry.stage === 'verifying') return 'Published locally · Waiting for Komga index scan';
     if (entry.backendType === 'torbox' && entry.state === 'downloading') {
       if (entry.bytesDownloaded !== undefined && entry.bytesDownloaded !== null && entry.bytesDownloaded > 0) {
         if (entry.totalBytes) {
@@ -752,7 +758,9 @@
                 <span class="error-desc">{describe(entry)}</span>
               </div>
               <div class="tools">
-                {#if entry.metadataHandoff && entry.metadataHandoff.state !== 'succeeded'}
+                {#if entry.failureStage === 'isolated_publication'}
+                  {#if session.admin}<ToolLink class="btn pill" tool="publication">Publication settings</ToolLink>{/if}
+                {:else if entry.metadataHandoff && entry.metadataHandoff.state !== 'succeeded'}
                   <button
                     class="btn pill spot"
                     disabled={busyItems[entry.chapterId] || entry.metadataHandoff.state === 'submitting'}
@@ -761,7 +769,7 @@
                     <Icon name="refresh" size={14} /> Retry metadata
                   </button>
                 {/if}
-                {#if entry.canRetryKomga && !entry.metadataHandoff}
+                {#if entry.canRetryKomga && !entry.metadataHandoff && entry.failureStage !== 'isolated_publication'}
                   <button
                     class="btn pill spot"
                     disabled={busyItems[entry.chapterId]}
@@ -774,7 +782,7 @@
                   <button class="btn pill" disabled={busyItems[entry.chapterId]} onclick={() => act('POST', `/downloads/${entry.chapterId}/retry`)}>Resume processing</button>
                   {#if session.admin}<ToolLink class="btn pill" tool="publication">Publication settings</ToolLink>{/if}
                 {/if}
-                {#if entry.state === 'failed'}
+                {#if entry.state === 'failed' && !entry.canRetryKomga}
                   <button
                     class="btn pill spot"
                     disabled={busyItems[entry.chapterId]}

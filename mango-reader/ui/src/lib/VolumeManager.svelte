@@ -5,7 +5,7 @@
   import { toast } from './toast.svelte';
   import {
     get, getVolumeManager,
-    discoverVolumeCandidates,
+    discoverVolumeCandidates, searchVolumeInventory,
     planVolumeManagerBatch,
     acquireVolumeManagerBatch,
     getAcquisitionSettings,
@@ -58,6 +58,36 @@
   let planningBatch = $state(false);
   let planResponse = $state<VolumeManagerBatchPlanResponse | null>(null);
   let planError = $state<string | null>(null);
+
+  let searchBusy = $state(false);
+  let searchNote = $state('');
+  async function searchSources() {
+    if (searchBusy || !summary) return;
+    const id = mangaId;
+    const series = summary.seriesId;
+    searchBusy = true;
+    searchNote = '';
+    error = null;
+    try {
+      const result = await searchVolumeInventory(id);
+      if (id !== mangaId || result.seriesId !== series) {
+        error = 'Series match changed. Refresh before searching again.';
+        return;
+      }
+      const issues = new Set(result.results.flatMap(r => Object.keys(r.providerErrors ?? {})));
+      const count = result.results.filter(r => r.candidateCount > 0).length;
+      await refresh();
+      filter = 'all';
+      searchNote = result.results.length
+        ? `Releases found for ${count} of ${result.results.length} volumes checked.`
+        : 'No confirmed volumes to search. Check the series match and release dates.';
+      if (issues.size) searchNote += ' Incomplete results. Check ' + [...issues].join(', ') + ' and search again.';
+    } catch {
+      error = 'Source search failed. Saved releases are still available.';
+    } finally {
+      searchBusy = false;
+    }
+  }
 
   export async function refresh() {
     loading = true;
@@ -281,6 +311,7 @@
 </script>
 
 <div class="volume-manager" data-testid="volume-manager">
+  {#if searchNote}<p class="vm-subtext" role="status">{searchNote}</p>{/if}
   <!-- Section Header -->
   <div class="vm-header">
     <div class="vm-title-col">
@@ -342,6 +373,9 @@
         </button>
       </div>
 
+      <button class="btn pill sm spot" onclick={searchSources} disabled={!summary || loading || searchBusy || searching != null}>
+        {searchBusy ? 'Searching…' : 'Search all volumes'}
+      </button>
       <button class="btn pill sm" onclick={refresh} disabled={loading} title="Refresh volume manager state">
         {#if loading}
           <span class="spin"><Icon name="spinner" size={14} stroke={3} /></span>

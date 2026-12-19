@@ -1790,6 +1790,9 @@ export const discoverVolumeCandidates = (id: number, volume: number, forceRefres
     {}
   );
 
+export const searchVolumeInventory = (id: number) =>
+  send<SeriesDiscoverySummary>('POST', `/manga/${id}/discover-missing?inventory=true`, {});
+
 export const discoverAllMissingCandidates = (id: number) =>
   send<SeriesDiscoverySummary>('POST', `/manga/${id}/discover-missing`, {});
 
