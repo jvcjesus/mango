@@ -235,7 +235,68 @@ pub struct Downloads {
     pub tracker: crate::transfer::TransferTracker,
 }
 
+fn schedule_verification(c: &rusqlite::Connection, id: i64, reason: &'static str) -> rusqlite::Result<()> {
+    c.execute("UPDATE downloads SET attempts=attempts+1,
+        state=CASE WHEN attempts>=4 THEN 'failed' ELSE 'verifying' END,
+        retry_at=CASE WHEN attempts>=4 THEN NULL ELSE strftime('%s','now')+30*(1<<attempts) END,
+        error=?2 WHERE chapter_id=?1 AND published_path IS NOT NULL AND state IN ('verifying','queued','metadata_wait')",
+        rusqlite::params![id,reason])?;
+    Ok(())
+}
+
 impl Downloads {
+    async fn verify_saved(&self, job: &Job, path: &str) -> std::result::Result<(), &'static str> {
+        let id = job.chapter;
+        let pipeline = self.pipeline.as_ref().ok_or("Configure the processing pipeline")?;
+        let (cfg, _, key) = pipeline.load_internal_config().await.map_err(|_| "Check Komga configuration")?;
+        if crate::pipeline::isolated_output() { return Err(crate::pipeline::ISOLATION_REASON); }
+        if !cfg.komga_enabled { return Err("Enable Komga verification and retry"); }
+        let file = Path::new(path);
+        if !file.is_file() || crate::pipeline::publisher::verify_cbz_integrity(file).is_err() {
+            return Err("Restore the missing or damaged published CBZ and check the mount");
+        }
+        let library = job.target_library_id.as_deref().or(cfg.komga_library_id.as_deref());
+        let root = cfg.verification_root(library).ok_or("Check Komga library ID and destination folder")?;
+        let volume = job.release_type == crate::release::ReleaseType::Volume;
+        let number = if volume { job.volume } else { job.chapter_number }.unwrap_or(job.number);
+        let client = crate::pipeline::komga::KomgaClient::new(pipeline.http.clone(), cfg.komga_url.clone(), key);
+        let title = job.publication_title();
+        if cfg.komf_enabled && !job.lang.as_deref().is_some_and(|l| matches!(l.to_lowercase().as_str(),"zh"|"chinese"|"mandarin")) {
+            pipeline.handoff_metadata(id, &title, file, library, volume, number, false).await
+                .map_err(|_| "Check the metadata handoff and Komga connection")?;
+            return Ok(());
+        }
+        let book = tokio::time::timeout(Duration::from_secs(20), client.resolve_published_book(
+            &title,library.unwrap_or_default(),file,Path::new(root),None,volume,number))
+            .await.map_err(|_| "Komga timed out. Check connectivity")?
+            .map_err(|_| "Check Komga access, library mapping and book identity")?;
+        let Some(book) = book else {
+            if cfg.komga_scan_enabled && matches!(job.attempts,0|3) {
+                tokio::time::timeout(Duration::from_secs(15),client.trigger_scan(library)).await
+                    .map_err(|_| "Komga scan request timed out")?.map_err(|_| "Komga rejected the scan. Check library permissions")?;
+            }
+            return Err("Book not indexed. Check that Komga monitors the published folder and can read the CBZ");
+        };
+        let path = path.to_owned();
+        self.db.call(move |c| {
+            let tx = c.transaction()?;
+            crate::pipeline::receipts::update_receipt_verification(&tx,&path,true,Some(&book.id),Some(&book.name),"verified",Some("Exact indexed file"))?;
+            crate::acquisition::service::complete_queued_publication(&tx,id)?;
+            tx.commit()?;
+            Ok(())
+        }).await.map_err(|_| "Could not save Komga verification")?;
+        pipeline.ownership.invalidate(job.manga_id);
+        if let Some(acq) = &self.acquisition {
+            let acq = acq.clone();
+            let db = self.db.clone();
+            let http = pipeline.http.clone();
+            tokio::spawn(async move {
+                let _ = crate::acquisition::orchestrator::advance_continuous_backlog(&db,http,Some(&acq),id).await;
+            });
+        }
+        Ok(())
+    }
+
     pub fn new(db: Db, images: Images, data_dir: &Path, keep_free_mb: u64) -> Self {
         Self {
             db,
@@ -346,6 +407,9 @@ impl Downloads {
 
     /// Retry/resume metadata delivery only. Never queues source retrieval or physical processing.
     pub async fn retry_metadata(&self, chapter: i64) -> Result<String> {
+        if crate::pipeline::isolated_output() {
+            return Err(AppError::bad_request(crate::pipeline::ISOLATION_REASON));
+        }
         let (title, path, library, name, number): (String,String,Option<String>,String,f64) = self.db.call(move |c| {
             Ok(c.query_row(
                 "SELECT m.title,
@@ -399,6 +463,9 @@ impl Downloads {
 
     /// Retries the Komga library scan stage without re-downloading or re-optimizing.
     pub async fn retry_komga(&self, chapter: i64) -> Result<String> {
+        if crate::pipeline::isolated_output() {
+            return Err(AppError::bad_request(crate::pipeline::ISOLATION_REASON));
+        }
         if self
             .db
             .call(move |c| Ok(crate::pipeline::komf::read(c, chapter)?.is_some()))
@@ -472,12 +539,14 @@ impl Downloads {
                 .unwrap_or(false);
             let target_library_id = target_lib_opt.or_else(|| {
                 if is_chinese {
-                    config.komga_chinese_library_id.or(config.komga_library_id)
+                    config.komga_chinese_library_id.clone()
                 } else {
-                    config.komga_library_id
+                    config.komga_library_id.clone()
                 }
             });
 
+            let root = config.verification_root(target_library_id.as_deref())
+                .ok_or_else(|| AppError::bad_request("Check the destination Komga library"))?.to_owned();
             let komga_client = crate::pipeline::komga::KomgaClient::new(
                 pipeline.http.clone(),
                 config.komga_url,
@@ -487,27 +556,10 @@ impl Downloads {
                 .trigger_scan(target_library_id.as_deref())
                 .await?;
 
-            // Bounded quick check before returning (does not hang HTTP request)
-            let policy = crate::pipeline::VerificationPolicy {
-                timeout: Duration::from_secs(3),
-                initial_delay: Duration::from_millis(500),
-                max_interval: Duration::from_secs(1),
-                backoff_factor: 1.5,
-            };
-
-            let verified = pipeline
-                .poll_verify_release(
-                    &komga_client,
-                    &title,
-                    target_library_id.as_deref(),
-                    is_vol,
-                    rel_num,
-                    policy,
-                )
-                .await
-                .unwrap_or(false);
-
-            if verified {
+            let book = tokio::time::timeout(Duration::from_secs(5),
+                komga_client.resolve_published_book(&title, target_library_id.as_deref().unwrap_or_default(),
+                    &path, Path::new(&root), None, is_vol, rel_num)).await.ok().transpose()?.flatten();
+            if let Some(book) = book {
                 pipeline.ownership.invalidate(manga_id);
                 let _ = pipeline
                     .ownership
@@ -515,7 +567,9 @@ impl Downloads {
                     .await;
                 self.db
                     .call(move |conn| {
-                        conn.execute("DELETE FROM downloads WHERE chapter_id = ?1", [chapter])?;
+                        crate::pipeline::receipts::update_receipt_verification(conn, &pub_path, true,
+                            Some(&book.id), Some(&book.name), "verified", Some("Exact Komga book after retry"))?;
+                        crate::acquisition::service::complete_queued_publication(conn, chapter)?;
                         Ok(())
                     })
                     .await?;
@@ -526,7 +580,7 @@ impl Downloads {
                 self.db
                     .call(move |conn| {
                         conn.execute(
-                            "UPDATE downloads SET state = 'verifying', error = 'Published — waiting for Komga' WHERE chapter_id = ?1",
+                            "UPDATE downloads SET state = 'verifying', attempts=0, retry_at=NULL, error = 'Published — waiting for Komga' WHERE chapter_id = ?1",
                             [chapter],
                         )?;
                         Ok(())
@@ -789,16 +843,29 @@ impl Downloads {
             for (ch_id, pub_path) in published_items {
                 let path = PathBuf::from(&pub_path);
                 if path.is_file() && crate::pipeline::publisher::verify_cbz_integrity(&path).is_ok() {
+                    if crate::pipeline::isolated_output() {
+                        let tx = conn.unchecked_transaction()?;
+                        let reason = crate::pipeline::ISOLATION_REASON;
+                        tx.execute("UPDATE downloads SET state='failed',error=?2,retry_at=NULL WHERE chapter_id=?1",
+                            rusqlite::params![ch_id, reason])?;
+                        tx.execute("UPDATE metadata_handoffs SET state='needs_review',message=?2,updated_at=strftime('%s','now')
+                            WHERE chapter_id=?1 AND state IN ('waiting_komga','needs_review') AND job_id IS NULL AND message!=?2",
+                            rusqlite::params![ch_id, reason])?;
+                        tx.execute("UPDATE publication_receipts SET verification_details=?2 WHERE chapter_id=?1
+                            AND verified_ownership=0 AND canonical_path=?3",rusqlite::params![ch_id,reason,pub_path])?;
+                        tx.commit()?;
+                        continue;
+                    }
                     let is_already_verified = conn
                         .query_row(
-                            "SELECT 1 FROM publication_receipts WHERE chapter_id = ?1 AND verified_ownership = 1",
-                            [ch_id],
+                            "SELECT 1 FROM publication_receipts WHERE chapter_id = ?1 AND canonical_path=?2 AND verified_ownership = 1",
+                            rusqlite::params![ch_id,pub_path],
                             |_| Ok(true),
                         )
                         .optional()?
                         .unwrap_or(false);
 
-                    if is_already_verified {
+                    if is_already_verified && !crate::pipeline::komf::read(conn,ch_id)?.is_some_and(|h| h.job_id.is_some() && h.state!="succeeded") {
                         tracing::info!("Startup recovery: chapter {} already has verified published canonical media, completing publication lifecycle", ch_id);
                         let _ = crate::acquisition::service::complete_queued_publication(conn, ch_id);
                         let _ = conn.execute(
@@ -807,7 +874,7 @@ impl Downloads {
                         );
                     } else {
                         conn.execute(
-                            "UPDATE downloads SET state = CASE WHEN EXISTS(SELECT 1 FROM metadata_handoffs h WHERE h.chapter_id=downloads.chapter_id) THEN CASE WHEN state='metadata_wait' THEN 'metadata_wait' ELSE state END ELSE 'verifying' END WHERE chapter_id = ?1",
+                            "UPDATE downloads SET state = CASE WHEN EXISTS(SELECT 1 FROM metadata_handoffs h WHERE h.chapter_id=downloads.chapter_id) THEN CASE WHEN state='metadata_wait' THEN 'metadata_wait' ELSE state END ELSE 'verifying' END WHERE chapter_id = ?1 AND state!='failed'",
                             [ch_id],
                         )?;
                     }
@@ -930,7 +997,7 @@ impl Downloads {
         pipeline: &crate::pipeline::Pipeline,
     ) -> Result<usize> {
         let (config, _, komga_key) = pipeline.load_internal_config().await.unwrap_or_default();
-        if !config.komga_enabled {
+        if !config.komga_enabled || crate::pipeline::isolated_output() {
             return Ok(0);
         }
 
@@ -944,7 +1011,7 @@ impl Downloads {
                             d.uploader, d.release_size, d.retrieved_path, d.collection_id, d.collection_name, d.magnet_url, d.retrieval_identity_json
                      FROM downloads d JOIN chapters c ON c.id = d.chapter_id JOIN manga m ON m.id = c.manga_id
                      LEFT JOIN sources s ON s.id = m.source_id
-                     WHERE d.state = 'verifying' AND d.published_path IS NOT NULL
+                     WHERE d.state = 'verifying' AND d.published_path IS NOT NULL AND NOT EXISTS (SELECT 1 FROM metadata_handoffs h WHERE h.chapter_id=d.chapter_id) AND COALESCE(d.retry_at,0)<=strftime('%s','now')+0
                      ORDER BY d.position, d.chapter_id",
                 )?;
                 let rows = stmt
@@ -1035,7 +1102,7 @@ impl Downloads {
 
         let komga_client = crate::pipeline::komga::KomgaClient::new(
             pipeline.http.clone(),
-            config.komga_url,
+            config.komga_url.clone(),
             komga_key,
         );
 
@@ -1062,11 +1129,12 @@ impl Downloads {
                 .as_deref()
                 .or(config.komga_library_id.as_deref());
 
-            match komga_client
-                .verify_release_indexed(&job.publication_title(), target_lib, is_vol, rel_num)
-                .await
-            {
-                Ok(true) => {
+            let Some(root) = config.verification_root(target_lib) else { continue };
+            let result = tokio::time::timeout(Duration::from_secs(15),
+                komga_client.resolve_published_book(&job.publication_title(), target_lib.unwrap_or_default(),
+                    &canonical_path, Path::new(root), None, is_vol, rel_num)).await;
+            match result.unwrap_or_else(|_| Err(AppError::internal("Komga timed out"))) {
+                Ok(Some(book)) => {
                     tracing::info!(
                         "Startup recovery: chapter {} already indexed in Komga, completing publication",
                         ch_id
@@ -1080,8 +1148,8 @@ impl Downloads {
                                 conn,
                                 &p_copy,
                                 true,
-                                None,
-                                None,
+                                Some(&book.id),
+                                Some(&book.name),
                                 "verified",
                                 Some("Verified in Komga on startup recovery"),
                             );
@@ -1095,7 +1163,7 @@ impl Downloads {
                         .await;
                     recovered_count += 1;
                 }
-                Ok(false) => {
+                Ok(None) => {
                     tracing::info!(
                         "Startup recovery: chapter {} waiting for Komga scan; triggering scan with backoff",
                         ch_id
@@ -1183,237 +1251,17 @@ impl Downloads {
             }
 
             // If this job was already published (e.g. restart recovery or retry from verification timeout):
-            if let Some(ref pub_path) = resolved_published_path {
-                let canonical_path = PathBuf::from(pub_path);
-                if canonical_path.is_file()
-                    && crate::pipeline::publisher::verify_cbz_integrity(&canonical_path).is_ok()
-                {
-                    // Do NOT redownload! Proceed directly to Komga verification
-                    if let Some(pipeline) = &self.pipeline {
-                        let live_stage = self.live_stage.clone();
-                        let chapter_id = job.chapter;
-                        let update_stage = move |stage: &str, msg: &str, dest: Option<String>| {
-                            if let Ok(mut lock) = live_stage.lock() {
-                                *lock = Some(AcquisitionLiveState {
-                                    chapter_id,
-                                    stage: stage.to_string(),
-                                    status_message: msg.to_string(),
-                                    destination: dest,
-                                });
-                            }
-                        };
-
-                        let (config, _, komga_key) =
-                            pipeline.load_internal_config().await.unwrap_or_default();
-                        if config.komf_enabled
-                            && job.lang.as_deref().is_none_or(|l| {
-                                !matches!(l.to_lowercase().as_str(), "zh" | "chinese" | "mandarin")
-                            })
-                        {
-                            let target_lib = job
-                                .target_library_id
-                                .as_deref()
-                                .or(config.komga_library_id.as_deref());
-                            let existing = self
-                                .db
-                                .call(move |c| {
-                                    Ok(crate::pipeline::komf::read(c, chapter_id)?.is_some_and(
-                                        |h| h.state != "waiting_komga" || h.job_id.is_some(),
-                                    ))
-                                })
-                                .await
-                                .unwrap_or(true);
-                            if !existing && config.komga_scan_enabled {
-                                if let Some(lib) = target_lib.filter(|id| {
-                                    Some(*id) == config.komga_library_id.as_deref()
-                                        && Some(*id) != config.komga_chinese_library_id.as_deref()
-                                }) {
-                                    let client = crate::pipeline::komga::KomgaClient::new(
-                                        pipeline.http.clone(),
-                                        config.komga_url.clone(),
-                                        komga_key,
-                                    );
-                                    let _ = client.trigger_scan(Some(lib)).await;
-                                }
-                            }
-                            let is_vol = job.release_type == crate::release::ReleaseType::Volume;
-                            let number = if is_vol {
-                                job.volume.unwrap_or(job.number)
-                            } else {
-                                job.chapter_number.unwrap_or(job.number)
-                            };
-                            let _ = pipeline
-                                .handoff_metadata(
-                                    chapter_id,
-                                    &job.publication_title(),
-                                    &canonical_path,
-                                    target_lib,
-                                    is_vol,
-                                    number,
-                                    false,
-                                )
-                                .await;
-                            *self.live_stage.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                            self.tracker.release_worker(ch_id);
-                            continue;
-                        }
-                        if config.komga_enabled && config.komga_scan_enabled {
-                            let komga_client = crate::pipeline::komga::KomgaClient::new(
-                                pipeline.http.clone(),
-                                config.komga_url,
-                                komga_key,
-                            );
-                            update_stage(
-                                "komga",
-                                "Triggering targeted Komga library scan...",
-                                Some(pub_path.clone()),
-                            );
-                            let target_lib = job
-                                .target_library_id
-                                .as_deref()
-                                .or(config.komga_library_id.as_deref());
-                            if let Ok(()) = komga_client.trigger_scan(target_lib).await {
-                                update_stage(
-                                    "verifying",
-                                    "Ownership verification pending in Komga...",
-                                    Some(pub_path.clone()),
-                                );
-                                let policy = pipeline.verification_policy();
-                                let is_vol =
-                                    job.release_type == crate::release::ReleaseType::Volume;
-                                let rel_num = if is_vol {
-                                    job.volume.unwrap_or(job.number)
-                                } else {
-                                    job.chapter_number.unwrap_or(job.number)
-                                };
-                                let verified = pipeline
-                                    .poll_verify_release(
-                                        &komga_client,
-                                        &job.publication_title(),
-                                        target_lib,
-                                        is_vol,
-                                        rel_num,
-                                        policy,
-                                    )
-                                    .await
-                                    .unwrap_or(false);
-                                if verified {
-                                    pipeline.ownership.invalidate(job.manga_id);
-                                    let _ = pipeline
-                                        .ownership
-                                        .get_title_ownership(job.manga_id, &job.publication_title())
-                                        .await;
-                                    let p_path_ver = pub_path.clone();
-                                    let _ = self
-                                        .db
-                                        .call(move |conn| {
-                                            let _ = crate::pipeline::receipts::update_receipt_verification(
-                                                conn,
-                                                &p_path_ver,
-                                                true,
-                                                None,
-                                                None,
-                                                "verified",
-                                                Some("Verified in Komga by download worker"),
-                                            );
-                                            crate::acquisition::service::complete_queued_publication(conn, chapter_id)?;
-                                            Ok(())
-                                        })
-                                        .await;
-                                    update_stage(
-                                        "complete",
-                                        "Acquisition complete — verified in Komga",
-                                        Some(pub_path.clone()),
-                                    );
-                                    if let Some(acq) = &self.acquisition {
-                                        let acq_c = acq.clone();
-                                        let db_c = self.db.clone();
-                                        let http_c = self
-                                            .pipeline
-                                            .as_ref()
-                                            .map(|p| p.http.clone())
-                                            .unwrap_or_else(reqwest::Client::new);
-                                        tokio::spawn(async move {
-                                            if let Err(e) = crate::acquisition::orchestrator::advance_continuous_backlog(
-                                                &db_c,
-                                                http_c,
-                                                Some(&acq_c),
-                                                chapter_id,
-                                            )
-                                            .await
-                                            {
-                                                tracing::warn!("Continuous backlog advancement error for chapter {chapter_id}: {e}");
-                                            }
-                                        });
-                                    }
-                                } else {
-                                    let backoff = (10 * (1 << (job.attempts as u32).min(5))).min(120);
-                                    let err_msg = if job.attempts >= 8 {
-                                        format!("Published locally · Komga scan pending (attempt {})", job.attempts + 1)
-                                    } else {
-                                        "Published — waiting for Komga".to_string()
-                                    };
-                                    let _ = self
-                                        .db
-                                        .call(move |conn| {
-                                            conn.execute(
-                                                "UPDATE downloads SET state = 'verifying', error = ?1, attempts = attempts + 1, retry_at = strftime('%s','now') + ?2 WHERE chapter_id = ?3",
-                                                rusqlite::params![&err_msg, backoff, chapter_id],
-                                            )?;
-                                            Ok(())
-                                        })
-                                        .await;
-                                }
-                            } else {
-                                let backoff = (10 * (1 << (job.attempts as u32).min(5))).min(120);
-                                tracing::warn!("Komga scan trigger failed for chapter {}, will retry in {}s", chapter_id, backoff);
-                                let _ = self
-                                    .db
-                                    .call(move |conn| {
-                                        conn.execute(
-                                            "UPDATE downloads SET state = 'verifying', error = 'Published — Komga scan trigger retry', attempts = attempts + 1, retry_at = strftime('%s','now') + ?2 WHERE chapter_id = ?1",
-                                            rusqlite::params![chapter_id, backoff],
-                                        )?;
-                                        Ok(())
-                                    })
-                                    .await;
-                                if let Some(p) = &self.pipeline {
-                                    p.ownership.invalidate(job.manga_id);
-                                }
-                            }
-                        } else {
-                            let _ = self
-                                .db
-                                .call(move |conn| {
-                                    crate::acquisition::service::complete_queued_publication(
-                                        conn, chapter_id,
-                                    )?;
-                                    Ok(())
-                                })
-                                .await;
-                            if let Some(acq) = &self.acquisition {
-                                let acq_c = acq.clone();
-                                let db_c = self.db.clone();
-                                let http_c = self
-                                    .pipeline
-                                    .as_ref()
-                                    .map(|p| p.http.clone())
-                                    .unwrap_or_else(reqwest::Client::new);
-                                tokio::spawn(async move {
-                                    let _ = crate::acquisition::orchestrator::advance_continuous_backlog(
-                                        &db_c,
-                                        http_c,
-                                        Some(&acq_c),
-                                        chapter_id,
-                                    )
-                                    .await;
-                                });
-                            }
-                        }
-                    }
-                    *self.live_stage.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                    continue;
+            if let Some(pub_path) = resolved_published_path {
+                let result = self.verify_saved(&job, &pub_path).await;
+                if let Err(reason) = result {
+                    let _ = self.db.call(move |c| {
+                        schedule_verification(c, ch_id, reason)?;
+                        Ok(())
+                    }).await;
                 }
+                *self.live_stage.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                self.tracker.release_worker(ch_id);
+                continue;
             }
 
             let outcome = if let Some(rel) = &job.retrieved_path {
@@ -2839,7 +2687,9 @@ pub(crate) fn read_queue(conn: &Connection) -> Result<QueueView> {
                         .as_deref()
                         .map(|e| e.to_lowercase().contains("komga"))
                         .unwrap_or(false));
-            let failure_stage = if state.starts_with("metadata_") {
+            let failure_stage = if error.as_deref() == Some(crate::pipeline::ISOLATION_REASON) {
+                Some("isolated_publication".to_string())
+            } else if state.starts_with("metadata_") {
                 Some("metadata".to_string())
             } else if can_retry_komga {
                 Some("komga".to_string())
@@ -3724,6 +3574,7 @@ mod tests {
         let original_meta = fs::metadata(&published_cbz).unwrap();
 
         let app = Router::new()
+            .route("/api/v1/libraries", get(|| async { Json(json!([{"id":"lib-en","name":"English","root":"/reader"}])) }))
             .route(
                 "/api/v1/libraries/lib-en/scan",
                 post(|| async { axum::http::StatusCode::NO_CONTENT }),
@@ -3751,7 +3602,7 @@ mod tests {
                             {
                                 "id": "book-ret",
                                 "seriesId": "series-ret",
-                                "name": "Retry Series v01",
+                                "name": "Retry Series v01", "url": "/reader/Retry Series/Retry Series v01.cbz",
                                 "number": 1.0,
                                 "metadata": {
                                     "title": "Retry Series v01",
@@ -3871,7 +3722,7 @@ mod tests {
                 let path = PathBuf::from(&pub_path);
                 if path.is_file() && crate::pipeline::publisher::verify_cbz_integrity(&path).is_ok() {
                     conn.execute(
-                        "UPDATE downloads SET state = 'verifying', error = 'Published — waiting for Komga' WHERE chapter_id = ?1",
+                        "UPDATE downloads SET state = 'verifying', attempts=0, retry_at=NULL, error = 'Published — waiting for Komga' WHERE chapter_id = ?1",
                         [ch_id],
                     )?;
                 } else {
@@ -4979,5 +4830,21 @@ mod import_assignment_recovery_tests {
         assert_eq!(job.number, 5.);
         assert_eq!(job.volume, Some(5.));
         assert_eq!(job.name, "Volume 5");
+    }
+}
+
+#[test]
+fn bounded_verification_survives_queue_reloads() {
+    let c = rusqlite::Connection::open_in_memory().unwrap();
+    c.execute_batch("CREATE TABLE downloads(chapter_id, state, attempts, retry_at, error, published_path);
+        INSERT INTO downloads VALUES(1,'verifying',0,NULL,NULL,'a.cbz');").unwrap();
+    for attempt in 1..=6 {
+        schedule_verification(&c,1,"Check mount").unwrap();
+        let (attempts,state,scheduled):(i64,String,bool) = c.query_row(
+            "SELECT attempts,state,retry_at IS NOT NULL FROM downloads",[],
+            |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+        assert_eq!(attempts,attempt.min(5));
+        assert_eq!(scheduled,attempt<5);
+        assert_eq!(state,if attempt>=5 {"failed"} else {"verifying"});
     }
 }

@@ -459,24 +459,13 @@ pub fn get_volume_manager_summary_with_ownership(
         vol_set.insert((v * 1000.0).round() as i64);
     }
 
-    // If still empty (e.g. non-catalog title without reconciliation), check chapters
-    if vol_set.is_empty() {
-        let ch_vols: Vec<f64> = conn
-            .prepare(
-                "SELECT DISTINCT chapter_number FROM chapters
-                 WHERE manga_id = ?1 AND chapter_number IS NOT NULL",
-            )
-            .and_then(|mut stmt| {
-                let rows = stmt.query_map([manga_id], |r| r.get(0))?;
-                Ok(rows.filter_map(|r| r.ok()).collect())
-            })
-            .unwrap_or_default();
-
-        for v in ch_vols {
-            if v > 0.0 && v <= 200.0 {
-                vol_set.insert((v * 1000.0).round() as i64);
-            }
-        }
+    // Source chapter positions cannot establish volume boundaries.
+    let mut saved = conn.prepare(
+        "SELECT volume_number FROM volume_discovery_status WHERE series_id IN (?1,?2)
+         UNION SELECT volume_number FROM discovered_release_candidates WHERE series_id IN (?1,?2)")?;
+    for number in saved.query_map(params![series_id,format!("manga:{manga_id}")], |r| r.get::<_,f64>(0))? {
+        let n = number?;
+        if n.is_finite() && n > 0.0 { vol_set.insert((n*1000.).round() as i64); }
     }
 
     // 5. Build lookup maps for volume details
@@ -563,9 +552,10 @@ pub fn get_volume_manager_summary_with_ownership(
         }
     }
 
+    let mut failures = HashMap::new();
     // Also include active downloads directly from downloads table
     if let Ok(mut stmt) = conn.prepare(
-        "SELECT d.chapter_id, c.name, c.chapter_number, d.state, d.external_job_id
+        "SELECT d.chapter_id, c.name, c.chapter_number, d.state, d.external_job_id, d.error
          FROM downloads d
          JOIN chapters c ON c.id = d.chapter_id
          WHERE (c.manga_id = ?1 OR c.manga_id = ?2
@@ -585,10 +575,13 @@ pub fn get_volume_manager_summary_with_ownership(
                 .unwrap_or(-1.0);
             let k = (vol * 1000.0).round() as i64;
             let job_id = ext_job.unwrap_or_else(|| format!("dl-{}", ch_id));
+            if matches!(state.as_str(),"failed"|"metadata_review"|"metadata_failed"|"verifying") {
+                if let Some(message) = r.get::<_,Option<String>>(5)? { failures.insert(k,message); }
+            }
             Ok((k, ActiveJobRow { job_id, stage: state }))
         }) {
             for item in rows.flatten() {
-                active_jobs_map.insert(item.0, item.1);
+                if item.0 > 0 { vol_set.insert(item.0); active_jobs_map.insert(item.0, item.1); }
             }
         }
     }
@@ -790,6 +783,9 @@ pub fn get_volume_manager_summary_with_ownership(
         // Display status & status label: represents the 10 distinct acquisition lifecycle states
         let (display_status, status_label) = if is_owned {
             ("owned".to_string(), "Owned in Komga".to_string())
+        } else if let Some(message) = failures.get(&k) {
+            let waiting = active_job.is_some_and(|j| j.stage=="verifying");
+            (if waiting {"verifying"} else {"review_required"}.to_string(), message.clone())
         } else if is_published {
             (
                 "published".to_string(),
@@ -1495,6 +1491,18 @@ mod tests {
             );"
         ).unwrap();
         conn
+    }
+
+    #[test]
+    fn saved_searches_are_visible_without_official_total() {
+        let conn = create_test_db();
+        conn.execute("INSERT INTO manga (id,title,source_id) VALUES (1092,'Series',0)",[]).unwrap();
+        for n in [2,4] {
+            conn.execute("INSERT INTO volume_discovery_status(series_id,volume_number,last_discovered_at,status,candidate_count,providers_checked)
+                VALUES ('manga:1092',?1,1000,'found',1,'[]')",[n]).unwrap();
+        }
+        let result = get_volume_manager_summary(&conn,1092).unwrap();
+        assert_eq!(result.volumes.iter().map(|v|v.volume_number).collect::<Vec<_>>(),vec![2.,4.]);
     }
 
     #[test]

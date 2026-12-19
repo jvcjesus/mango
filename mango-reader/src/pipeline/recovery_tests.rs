@@ -342,8 +342,8 @@ async fn test_e2e_approval_publication_receipt_and_restart_recovery_lifecycle() 
         })
         .await
         .unwrap();
-    // Restart recovery checked published file on disk, saw it valid, and restored state to 'verifying'
-    assert_eq!(recovered_state, "verifying");
+    // Restart cannot silently reset a terminal failure and its retry budget.
+    assert_eq!(recovered_state, "failed");
 
     // Step 9: Downstream worker checks canonical recovery
     let recovered_canonical = Downloads::check_and_recover_published_canonical(&env.db, chapter_id)
@@ -811,6 +811,7 @@ async fn test_recovery_01_verifying_job_recovered_when_komga_already_indexed() {
     }).await.unwrap();
 
     let app = Router::new()
+            .route("/api/v1/libraries", get(|| async { Json(json!([{"id":"lib-test","name":"English","root":"/reader"}])) }))
         .route("/api/v1/series", get(|| async {
             Json(json!({
                 "content": [{
@@ -826,7 +827,7 @@ async fn test_recovery_01_verifying_job_recovered_when_komga_already_indexed() {
                 "content": [{
                     "id": "b-haikyu-6",
                     "seriesId": "s-haikyu",
-                    "name": "Haikyu!! v06",
+                    "name": "Haikyu!! v06", "url": "/reader/Haikyu!!/Haikyu!! v06.cbz",
                     "number": 6.0,
                     "metadata": {
                         "number": "6",

@@ -771,10 +771,10 @@ done
                 release_type: crate::release::ReleaseType::Volume,
                 ..Default::default()
             };
-            let AcquisitionOutcome::Complete(path) =
+            let AcquisitionOutcome::PublishedScanFailed { destination: path, .. } =
                 pipeline.process_download(&source, &job).await.unwrap()
             else {
-                panic!("Local publish should complete")
+                panic!("Publication should preserve the unverified file")
             };
             let entries = tests::entries(&path);
             assert_eq!(entries["001.jpg"], original);

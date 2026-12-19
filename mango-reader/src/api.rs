@@ -1575,6 +1575,7 @@ async fn get_manga_volume_ranking_breakdown(
 async fn post_manga_discover_missing(
     Me(app): Me,
     Path(id): Path<i64>,
+    Query(options): Query<std::collections::HashMap<String,String>>,
 ) -> Result<Json<crate::acquisition::discovery::SeriesDiscoverySummary>> {
     let existing = app
         .db
@@ -1600,10 +1601,11 @@ async fn post_manga_discover_missing(
         summary.series_id
     };
 
-    let summary = crate::acquisition::discovery::discover_missing_for_series(
+    let summary = crate::acquisition::discovery::discover_inventory(
         &app.db,
         app.acquisition.http.clone(),
         &series_id,
+        options.get("inventory").is_some_and(|v| v == "true"),
     )
     .await?;
 
@@ -4910,6 +4912,9 @@ async fn post_receipt_rescan(
     Path(id): Path<String>,
 ) -> Result<Json<Value>> {
     app.me.admin()?;
+    if crate::pipeline::isolated_output() {
+        return Err(AppError::bad_request(crate::pipeline::ISOLATION_REASON));
+    }
     let receipt_id = id.clone();
     let receipt = app
         .db

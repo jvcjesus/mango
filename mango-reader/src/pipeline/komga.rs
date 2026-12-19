@@ -748,6 +748,9 @@ impl KomgaClient {
                 )
             }));
             for book in books {
+                if book.media.as_ref().and_then(|m|m.status.as_deref()).is_some_and(|s| s != "READY") {
+                    continue;
+                }
                 if book.library_id.as_deref().is_some_and(|id| id != library) {
                     return Err(AppError::bad_request("Conflicting Komga book library"));
                 }

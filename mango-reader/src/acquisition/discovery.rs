@@ -24,12 +24,13 @@ fn prune_refreshed_providers(
     series: &str,
     volume: f64,
     errors: &HashMap<String, String>,
+    series_search: bool,
 ) -> Result<()> {
     conn.execute(
         "DELETE FROM discovered_release_candidates
          WHERE series_id = ?1 AND ABS(volume_number - ?2) < 0.001
-           AND provider NOT IN (SELECT key FROM json_each(?3))",
-        params![series, volume, serde_json::to_string(errors)?],
+           AND (?4=0 OR provider IN ('madokami','nyaa')) AND provider NOT IN (SELECT key FROM json_each(?3))",
+        params![series, volume, serde_json::to_string(errors)?, series_search],
     )?;
     Ok(())
 }
@@ -551,7 +552,7 @@ pub async fn discover_for_volume_with_opts(
     db.call(move |conn| {
         let tx = conn.transaction()?;
         let conn = &tx;
-        prune_refreshed_providers(conn, &s_id_save, volume_number, &res_c.provider_errors)?;
+        prune_refreshed_providers(conn, &s_id_save, volume_number, &res_c.provider_errors, false)?;
 
         // Insert fresh candidates
         for c in &res_c.candidates {
@@ -681,14 +682,26 @@ pub async fn discover_missing_for_series(
     http: Client,
     series_id: &str,
 ) -> Result<SeriesDiscoverySummary> {
+    discover_inventory(db, http, series_id, false).await
+}
+
+pub async fn discover_inventory(db: &Db, http: Client, series_id: &str, include_owned: bool)
+    -> Result<SeriesDiscoverySummary> {
     let s_id = series_id.to_string();
     let reconciliation = db
         .call(move |conn| get_reconciliation(conn, &s_id))
         .await?
         .ok_or_else(|| AppError::not_found(format!("Series reconciliation not found for {series_id}")))?;
 
-    let missing_volumes = reconciliation.missing_volumes;
+    let mut missing_volumes = reconciliation.missing_volumes;
     let missing_volumes_count = missing_volumes.len();
+    // Include owned units for explicit inventory searches without generating recommendations.
+    if include_owned {
+        for &n in &reconciliation.owned_volumes {
+            if !missing_volumes.contains(&n) { missing_volumes.push(n); }
+        }
+    }
+
 
     if missing_volumes.is_empty() {
         return Ok(SeriesDiscoverySummary {
@@ -824,13 +837,15 @@ pub async fn discover_missing_for_series(
         // Classify deduped_series for this volume in-memory
         let mut candidates_for_vol = Vec::new();
         for raw_cand in &deduped_series {
-            let (match_type, detected_v, is_digital) =
+            let (match_type, detected_v, is_digital) = if raw_cand.provider == "madokami" {
+                let (kind, n, digital, _, _) =
+                    super::madokami::classify_madokami_file(&raw_cand.raw_title, Some(vol));
+                (kind, n, digital)
+            } else {
                 super::providers::classify_candidate_release(
-                    &raw_cand.title,
-                    &raw_cand.raw_title,
-                    Some(vol),
-                    None,
-                );
+                    &raw_cand.title, &raw_cand.raw_title, Some(vol), None,
+                )
+            };
             if match_type != CandidateMatchType::Rejected {
                 let mut c = raw_cand.clone();
                 c.match_type = match_type;
@@ -869,11 +884,12 @@ pub async fn discover_missing_for_series(
         let edition_c = reconciliation.edition.clone();
         let mb_id = reconciliation.mangabaka_id;
         let s_title = series_title.clone();
+        let owned = reconciliation.owned_volumes.contains(&vol);
 
         db.call(move |conn| {
             let tx = conn.transaction()?;
             let conn = &tx;
-            prune_refreshed_providers(conn, &s_id_save, vol, &res_c.provider_errors)?;
+            prune_refreshed_providers(conn, &s_id_save, vol, &res_c.provider_errors, true)?;
 
             for c in &res_c.candidates {
                 conn.execute(
@@ -947,7 +963,7 @@ pub async fn discover_missing_for_series(
                 ],
             )?;
 
-            if let Some(top) = &res_c.top_candidate {
+            if let Some(top) = res_c.top_candidate.as_ref().filter(|_| !owned) {
                 record_event_full(
                     conn,
                     &s_id_save,
@@ -999,11 +1015,12 @@ mod tests {
             INSERT INTO discovered_release_candidates VALUES
             ('manga:1',17,'madokami','encoded%21'),
             ('manga:1',17,'nyaa','other'),
+            ('manga:1',17,'keiyoushi','extension'),
             ('manga:1',18,'nyaa','next');",
         )
         .unwrap();
         let errors = HashMap::from([("madokami".to_owned(), "offline".to_owned())]);
-        prune_refreshed_providers(&c, "manga:1", 17.0, &errors).unwrap();
+        prune_refreshed_providers(&c, "manga:1", 17.0, &errors, true).unwrap();
         let ids = || {
             c.prepare(
                 "SELECT candidate_id FROM discovered_release_candidates ORDER BY candidate_id",
@@ -1014,8 +1031,8 @@ mod tests {
             .collect::<rusqlite::Result<Vec<_>>>()
             .unwrap()
         };
-        assert_eq!(ids(), ["encoded%21", "next"]);
-        prune_refreshed_providers(&c, "manga:1", 17.0, &HashMap::new()).unwrap();
+        assert_eq!(ids(), ["encoded%21", "extension", "next"]);
+        prune_refreshed_providers(&c, "manga:1", 17.0, &HashMap::new(), false).unwrap();
         assert_eq!(ids(), ["next"]);
     }
 

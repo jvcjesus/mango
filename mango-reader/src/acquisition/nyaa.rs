@@ -54,9 +54,13 @@ impl NyaaClient {
         let encoded_query = url_encode(query);
         let url = format!("{}/?page=rss&c={}&f=0&q={}", self.base_url, cat, encoded_query);
 
+        let mut releases = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for page in 1..=5 {
+        let page_url = if page == 1 { url.clone() } else { format!("{url}&p={page}") };
         let resp = self
             .http
-            .get(&url)
+            .get(&page_url)
             .timeout(super::interactive::PROVIDER_DEADLINE)
             .header("User-Agent", "Mango/1.0 (Manga Acquisition)")
             .send()
@@ -76,7 +80,17 @@ impl NyaaClient {
             .await
             .map_err(|e| AppError::new(502, "bad_gateway", format!("Failed to read Nyaa RSS body: {e}")))?;
 
-        Ok(parse_nyaa_rss(&xml))
+        let batch = parse_nyaa_rss(&xml);
+        let more = xml.matches("<item>").count() >= 75 || xml.contains("rel=\"next\"") || xml.contains("rel='next'");
+        let previous = releases.len();
+        for release in batch {
+            if seen.insert(release.info_hash.clone().unwrap_or_else(|| release.source_item_id.clone())) {
+                releases.push(release);
+            }
+        }
+        if !more || previous == releases.len() { break; }
+        }
+        Ok(releases)
     }
 }
 
@@ -1614,4 +1628,22 @@ mod unicode_regressions {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn rss_pagination_preserves_distinct_volumes_and_deduplicates_repeats() {
+    let server = axum::Router::new().route("/",axum::routing::get(|uri: axum::http::Uri| async move {
+        let first = "<item><title>Series v01</title><guid>https://nyaa.si/view/1</guid></item>";
+        if uri.query().unwrap_or_default().contains("&p=2") {
+            format!("{first}<item><title>Series v02</title><guid>https://nyaa.si/view/2</guid></item>")
+        } else { format!("<link rel='next'/>{first}") }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move { axum::serve(listener,server).await.unwrap() });
+    let results = NyaaClient::new(reqwest::Client::new(),Some(format!("http://{addr}")))
+        .search("Series",None).await.unwrap();
+    task.abort();
+    assert_eq!(results.len(),2);
+    assert_eq!(results[1].title,"Series v02");
 }

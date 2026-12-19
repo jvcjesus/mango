@@ -162,6 +162,26 @@ pub struct PipelineConfig {
     pub mangabaka_validated: Option<bool>,
 }
 
+/// Deployment guard for staging volumes which are not mounted on the reader.
+pub(crate) fn isolated_output() -> bool {
+    std::env::var("MANGO_ISOLATED_PUBLICATION").as_deref() == Ok("1")
+}
+
+pub(crate) const ISOLATION_REASON: &str =
+    "Saved in TEST storage outside Komga. An administrator must connect the publication folder to a test library before retrying.";
+
+impl PipelineConfig {
+    pub(crate) fn verification_root(&self, library: Option<&str>) -> Option<&str> {
+        let id = library.filter(|id| !id.is_empty())?;
+        match (self.komga_library_id.as_deref() == Some(id),
+               self.komga_chinese_library_id.as_deref() == Some(id)) {
+            (true, false) => self.library_dir.as_deref(),
+            (false, true) => self.chinese_library_dir.as_deref(),
+            _ => None,
+        }
+    }
+}
+
 impl Default for PipelineConfig {
     fn default() -> Self {
         Self {
@@ -1569,7 +1589,7 @@ impl Pipeline {
                 rusqlite::params![chapter_id, p_str],
             )?;
             conn.execute(
-                "UPDATE downloads SET published_path = ?2, published_at = ?3, target_library_id = ?4, state = 'verifying', error = 'Published — waiting for Komga' WHERE chapter_id = ?1",
+                "UPDATE downloads SET published_path = ?2, published_at = ?3, target_library_id = ?4, attempts=0, retry_at=NULL, state = 'verifying', error = 'Published — waiting for Komga' WHERE chapter_id = ?1",
                 rusqlite::params![chapter_id, p_str, now as i64, t_lib],
             )?;
             if pub_size > 0 && !pub_sha256.is_empty() {
@@ -1617,45 +1637,12 @@ impl Pipeline {
             Ok(())
         }).await?;
 
-        if config.komf_enabled
-            && !is_chinese
-            && (!config.komga_enabled || !config.komga_scan_enabled)
+        if isolated_output() || !config.komga_enabled || !config.komga_scan_enabled
+            || config.verification_root(target_library_id).is_none()
         {
-            let _ = self
-                .db
-                .call(move |conn| {
-                    crate::acquisition::service::record_acquisition_complete(conn, chapter_id)?;
-                    Ok(())
-                })
-                .await;
-            let done = self
-                .handoff_metadata(
-                    job.chapter,
-                    &publication_title,
-                    &canonical_dest,
-                    target_library_id,
-                    is_volume,
-                    release_num,
-                    false,
-                )
-                .await
-                .unwrap_or(false);
-            let p_str_meta = canonical_dest_str.clone();
-            let _ = self.db.call(move |conn| {
-                receipts::update_receipt_metadata_status(
-                    conn,
-                    &p_str_meta,
-                    if done { "complete" } else { "failed" },
-                    if done { None } else { Some("KOMF metadata handoff timed out") },
-                )
-            }).await;
-            return Ok(if done {
-                AcquisitionOutcome::Complete(canonical_dest)
-            } else {
-                AcquisitionOutcome::PublishedPendingMetadata(canonical_dest)
-            });
-        }
-        if !config.komga_enabled || !config.komga_scan_enabled {
+            let reason = if isolated_output() { ISOLATION_REASON } else {
+                "Saved locally. Check Komga connection, scan settings and destination library before retrying."
+            };
             self.record_event(PipelineEvent {
                 id: format!("{}-{}", job.chapter, now),
                 timestamp: now,
@@ -1668,53 +1655,21 @@ impl Pipeline {
                 destination: Some(canonical_dest_str.clone()),
                 mangabaka_status,
                 optimizer_status,
-                komga_status: "skipped: komga disabled".to_string(),
-                error: None,
+                komga_status: reason.to_string(),
+                error: Some(reason.to_string()),
                 mangabaka_id: resolved_mangabaka_id,
                 anilist_id,
                 requested_unit: Some(requested_unit.clone()),
             });
 
-            let p_str_ver = canonical_dest_str.clone();
-            let _ = self
-                .db
-                .call(move |conn| {
-                    crate::acquisition::service::complete_queued_publication(conn, chapter_id)?;
-                    let _ = receipts::update_receipt_ownership_verified(conn, &p_str_ver, true);
-                    Ok(())
-                })
-                .await;
-
-            on_stage("complete", "Acquisition complete", Some(canonical_dest_str));
-            return Ok(AcquisitionOutcome::Complete(canonical_dest));
-        }
-
-        if config.komf_enabled
-            && !is_chinese
-            && target_library_id.is_none_or(|id| {
-                Some(id) != config.komga_library_id.as_deref()
-                    || Some(id) == config.komga_chinese_library_id.as_deref()
-            })
-        {
-            let _ = self
-                .db
-                .call(move |conn| {
-                    crate::acquisition::service::record_acquisition_complete(conn, chapter_id)?;
-                    Ok(())
-                })
-                .await;
-            let _ = self
-                .handoff_metadata(
-                    job.chapter,
-                    &publication_title,
-                    &canonical_dest,
-                    target_library_id,
-                    is_volume,
-                    release_num,
-                    false,
-                )
-                .await;
-            return Ok(AcquisitionOutcome::PublishedPendingMetadata(canonical_dest));
+            self.db.call(move |c| {
+                c.execute("UPDATE downloads SET state='failed', error=?2, retry_at=NULL WHERE chapter_id=?1",
+                    rusqlite::params![chapter_id, reason])?;
+                Ok(())
+            }).await?;
+            return Ok(AcquisitionOutcome::PublishedScanFailed {
+                destination: canonical_dest, error: reason.to_string(),
+            });
         }
 
         // 7. Trigger only the configured destination Komga library scan
@@ -1785,13 +1740,6 @@ impl Pipeline {
         let policy = self.verification_policy();
 
         if config.komf_enabled && !is_chinese {
-            let _ = self
-                .db
-                .call(move |conn| {
-                    crate::acquisition::service::record_acquisition_complete(conn, chapter_id)?;
-                    Ok(())
-                })
-                .await;
             on_stage(
                 "metadata",
                 "Resolving exact Komga book / waiting for KOMF metadata",
@@ -1824,7 +1772,14 @@ impl Pipeline {
             )
             .await?;
 
-        if reconciliation.is_verified {
+        let exact = if reconciliation.is_verified {
+            tokio::time::timeout(Duration::from_secs(15),komga_client.resolve_published_book(
+                &publication_title,target_library_id.unwrap_or_default(),&canonical_dest,
+                &pub_meta.target_library_root,None,is_volume,release_num
+            )).await.ok().and_then(Result::ok).flatten()
+        } else { None };
+        if exact.as_ref().is_some_and(|b| Some(&b.id)==reconciliation.book_id.as_ref()) {
+
             self.ownership.invalidate(job.manga_id);
             let _ = self
                 .ownership
@@ -1907,7 +1862,7 @@ impl Pipeline {
             let err_clone = review_msg.clone();
             let _ = self.db.call(move |conn| {
                 conn.execute(
-                    "UPDATE downloads SET state = 'verifying', error = ?2 WHERE chapter_id = ?1",
+                    "UPDATE downloads SET state = 'failed', retry_at=NULL, error = ?2 WHERE chapter_id = ?1",
                     rusqlite::params![chapter_id, err_clone],
                 )?;
                 let _ = receipts::update_receipt_verification(
@@ -2832,6 +2787,7 @@ exit 0
         fs::create_dir_all(&staging_dir).unwrap();
 
         let app = Router::new()
+            .route("/api/v1/libraries", get(|| async { Json(json!([{"id":"lib-en","name":"English","root":"/reader"}])) }))
             .route(
                 "/api/v1/libraries/lib-en/scan",
                 post(|| async { StatusCode::NO_CONTENT }),
@@ -2859,7 +2815,7 @@ exit 0
                             {
                                 "id": "book-1",
                                 "seriesId": "series-1",
-                                "name": "Solo Leveling v01",
+                                "name": "Solo Leveling v01", "url": "/reader/Solo Leveling/Solo Leveling v01.cbz",
                                 "number": 1.0,
                                 "metadata": {
                                     "title": "Solo Leveling v01",
@@ -2988,6 +2944,7 @@ exit 0
         let poll_flag = poll_count.clone();
 
         let app = Router::new()
+            .route("/api/v1/libraries", get(|| async { Json(json!([{"id":"lib-en","name":"English","root":"/reader"}])) }))
             .route(
                 "/api/v1/libraries/lib-en/scan",
                 post(|| async { StatusCode::NO_CONTENT }),
@@ -3019,7 +2976,7 @@ exit 0
                             Json(json!({
                                 "content": [
                                     {
-                                        "id": "book-1",
+                                        "id": "book-1", "url": "/reader/Delayed Series/Delayed Series v01.cbz",
                                         "seriesId": "series-delayed",
                                         "name": "Delayed Series v01",
                                         "number": 1.0,
@@ -3688,7 +3645,7 @@ mod identity_override_pipeline_tests {
         let stored: String = db
             .call(|conn| {
                 Ok(conn.query_row(
-                    "SELECT retrieval_identity_json FROM acquisition_history WHERE chapter_id=1 AND outcome='completed'",
+                    "SELECT retrieval_identity_json FROM acquisition_history WHERE chapter_id=1 AND outcome='published'",
                     [],
                     |row| row.get(0),
                 )?)

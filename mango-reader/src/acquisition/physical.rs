@@ -686,8 +686,8 @@ mod tests {
             .await
             .unwrap();
         finish_candidate(&db, &job).await.unwrap();
-        let crate::pipeline::AcquisitionOutcome::Complete(published) = outcome else {
-            panic!("Local publication should complete without Komga");
+        let crate::pipeline::AcquisitionOutcome::PublishedScanFailed { destination: published, .. } = outcome else {
+            panic!("The local file should remain unverified without Komga");
         };
         assert!(published.is_file());
         assert!(published.to_string_lossy().contains("v05"));

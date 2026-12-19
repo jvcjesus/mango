@@ -152,14 +152,7 @@ impl MadokamiClient {
             self.base_url,
             crate::acquisition::nyaa::url_encode(series_title)
         );
-        let search_html = match self.fetch_html(&search_url).await {
-            Ok(html) => html,
-            Err(e) => {
-                tracing::warn!("Madokami search query failed for '{series_title}': {e}");
-                return Ok(Vec::new());
-            }
-        };
-
+        let search_html = self.fetch_html(&search_url).await?;
         let matching_dirs = parse_madokami_search_results(&search_html);
         if matching_dirs.is_empty() {
             tracing::debug!("Madokami search returned 0 matching directories for '{series_title}'");
@@ -168,7 +161,8 @@ impl MadokamiClient {
 
         // Select the primary series root directory (shortest directory matching /Manga/...)
         let root_dir = select_primary_series_directory(&matching_dirs, series_title)
-            .unwrap_or_else(|| matching_dirs[0].clone());
+            .or_else(|| (matching_dirs.len()==1).then(|| matching_dirs[0].clone()))
+            .ok_or_else(|| AppError::bad_request("Several Madokami series match. Check the source title."))?;
 
         // 2. Traversal: inspect series root and relevant subdirectories (e.g. !(Digital)*)
         let parsed_files = self.traverse_series_directory(&root_dir, query.target_volume).await?;
@@ -272,17 +266,8 @@ impl MadokamiClient {
             }
 
             let dir_url = format!("{}{}", self.base_url, dir_path);
-            let html = match self.fetch_html(&dir_url).await {
-                Ok(h) => {
-                    request_count += 1;
-                    h
-                }
-                Err(e) => {
-                    tracing::warn!("Failed to fetch Madokami directory '{dir_path}': {e}");
-                    continue;
-                }
-            };
-
+            request_count += 1;
+            let html = self.fetch_html(&dir_url).await?;
             let entries = parse_madokami_directory_listing(&html, &dir_path);
             for entry in entries {
                 match entry {
@@ -399,7 +384,7 @@ pub fn select_primary_series_directory(dirs: &[String], series_title: &str) -> O
         .iter()
         .filter(|d| {
             let last_seg = d.trim_end_matches('/').rsplit('/').next().unwrap_or("");
-            let norm_seg = last_seg
+            let norm_seg = url_decode(last_seg)
                 .to_ascii_lowercase()
                 .replace([' ', '_', '-', '!', ':', '\''], "");
             norm_seg == norm_title
@@ -1109,4 +1094,10 @@ mod tests {
             _ => panic!("Expected file"),
         }
     }
+}
+
+#[test]
+fn encoded_directory_wins_over_other_editions() {
+    let dirs = vec!["/Manga/A/A%20B%20Deluxe".to_owned(), "/Manga/A/A%20B%21".to_owned()];
+    assert_eq!(select_primary_series_directory(&dirs, "A B!"), Some(dirs[1].clone()));
 }

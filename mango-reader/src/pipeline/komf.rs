@@ -187,11 +187,23 @@ async fn finish(db: &Db, chapter: i64, state: &str, message: &str) -> Result<boo
     let message = message.to_owned();
     db.call(move |conn| {
         if state != "succeeded" && read(conn,chapter)?.is_some_and(|h| h.state=="succeeded") { return Ok(true); }
+        let mut state = state;
+        let mut message = message;
+        if state == "waiting_komga" || state == "unknown" && read(conn,chapter)?.is_some_and(|h|h.job_id.is_some()) {
+            conn.execute("UPDATE downloads SET attempts=attempts+1 WHERE chapter_id=?1",[chapter])?;
+            let attempts = conn.query_row("SELECT COALESCE(MAX(attempts),0) FROM downloads WHERE chapter_id=?1",[chapter],|r|r.get::<_,i64>(0))?;
+            if attempts >= 5 {
+                message = if state=="waiting_komga" {
+                    "Komga did not index this file. Check library mounts, access and scan status before retrying."
+                } else { "Metadata job timed out. Check KOMF and retry the saved job." }.into();
+                state = "needs_review".into();
+            }
+        }
         conn.execute("UPDATE metadata_handoffs SET state=?2,message=?3,updated_at=strftime('%s','now') WHERE chapter_id=?1", rusqlite::params![chapter,state,message])?;
         if state == "succeeded" { crate::acquisition::service::complete_queued_publication(conn, chapter)?; return Ok(true); }
         let queue_state = if state=="waiting_komga" {"verifying"} else if state=="needs_review" {"metadata_review"}
             else if state=="unknown" && read(conn,chapter)?.is_some_and(|h|h.job_id.is_some()) {"metadata_wait"} else {"metadata_failed"};
-        conn.execute("UPDATE downloads SET state=?2,error=?3,retry_at=strftime('%s','now')+60 WHERE chapter_id=?1", rusqlite::params![chapter,queue_state,message])?;
+        conn.execute("UPDATE downloads SET state=?2,error=?3,retry_at=CASE WHEN ?2 IN ('verifying','metadata_wait') THEN strftime('%s','now')+30*(1<<MIN(attempts,4)) ELSE NULL END WHERE chapter_id=?1", rusqlite::params![chapter,queue_state,message])?;
         if state == "failed" || state == "needs_review" {
             let _ = crate::acquisition::service::record_metadata_action_required(conn, chapter, &message);
         }
@@ -251,6 +263,9 @@ impl Pipeline {
             return Err(AppError::bad_request("KOMF handoff is disabled"));
         }
         let path = path.to_string_lossy().into_owned();
+        if retry {
+            self.db.call(move |c| { c.execute("UPDATE downloads SET attempts=0 WHERE chapter_id=?1",[chapter])?; Ok(()) }).await?;
+        }
         let initial_path = path.clone();
         let existing = self.db.call(move |c| Ok(read(c, chapter)?)).await?;
         if let Some(ref old) = existing {
@@ -389,6 +404,10 @@ impl Pipeline {
                     .min(policy.max_interval.as_secs_f64()),
             );
         };
+        let receipt_path = path.clone();
+        let evidence = (book.id.clone(), book.name.clone());
+        self.db.call(move |c| super::receipts::update_receipt_verification(
+            c,&receipt_path,true,Some(&evidence.0),Some(&evidence.1),"verified",Some("Exact book before metadata handoff"))).await?;
         let bound_book = book.id.clone();
         let bound_series = book.series_id.clone();
         let bound_library = library.to_owned();

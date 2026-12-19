@@ -708,6 +708,7 @@ async fn test_scenario_ah_end_to_end_acquisition_workflow() {
 
     // Mock TorBox and Komga server
     let app = Router::new()
+            .route("/api/v1/libraries", get(|| async { Json(json!([{"id":"lib-manga","name":"English","root":"/reader"}])) }))
         .route(
             "/v1/api/torrents/createtorrent",
             post(|| async {
@@ -787,7 +788,7 @@ async fn test_scenario_ah_end_to_end_acquisition_workflow() {
                         {
                             "id": "book-1",
                             "seriesId": "series-1",
-                            "name": "Berserk v01",
+                            "name": "Berserk v01", "url": "/reader/Berserk/Berserk v01.cbz",
                             "number": 1.0,
                             "metadata": { "title": "Berserk v01", "number": "1", "numberSort": 1.0 }
                         }
