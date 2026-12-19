@@ -1,4 +1,6 @@
-# Mango TEST isolation and release checklist
+# Disposable TEST isolation and release checklist
+
+Use this checklist when creating a disposable environment. The shared deployment named Mango TEST also handles permanent English acquisitions. Preserve its active publication configuration during routine image upgrades. See [acquisition recovery](acquisition-recovery.md#shared-publication-route) before changing mounts.
 
 The canonical filesystem and Komga determine physical ownership. A TEST database can contain historical live paths, credentials and external job IDs. Changing the output directories alone cannot isolate retries. Keep the canonical mounts read-only at the container boundary, including during rollback. Never relabel shared media for a test deployment.
 

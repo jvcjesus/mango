@@ -6,7 +6,7 @@
 2. On eligible English series, choose Find missing volumes or Volumes. Mango checks that the Komga series, edition and owned numbers agree with the saved comparison. Recheck volumes and verify tracker matches if they disagree.
 3. Missing shows released gaps that can be acted on. Available narrows this to volumes with saved releases. In progress includes staged archives and publications awaiting verification. Availability does not guarantee that the provider is currently reachable.
 4. Use Find Volume to search for one release. All Releases allows choosing another release. Select available and Review downloads preview several volumes together. A simulation never authorizes a transfer.
-5. In Activity, Downloads shows transfers and archives awaiting processing. Publication settings opens in context. With publication disabled, an archive remains staged. Enabling processing and explicitly choosing Resume processing reuses the saved archive. Leave publication disabled on the shared TEST installation.
+5. In Activity, Downloads shows transfers and archives awaiting processing. Publication settings opens in context. With publication disabled, an archive remains staged. Enabling processing and explicitly choosing Resume processing reuses the saved archive. Check the active publication route before resuming.
 6. Only verified inventory establishes Komga ownership. Open in Komga uses the reader address configured in Library.
 
 ## Implementation decisions
@@ -32,7 +32,7 @@ For server acceptance, make a private SQLite snapshot and copy only the matching
 
 ## Deployment and rollback
 
-Check the service revision and read-only canonical mounts. Stop only Mango TEST, create an offline private SQLite backup and verify integrity and foreign keys. Preserve the previous image tag. Verify the new bundle, authenticated API boundaries, archive integrity, queue, execution, receipt and tracker counts. Roll back the image if startup fails. Older versions may not understand staged rows. Stop the worker and preserve new data before considering any database restore. Never restore over a running database.
+Check the service revision and compare the mounts with the intended publication route. Stop only Mango TEST, create an offline private SQLite backup and verify integrity and foreign keys. Preserve the previous image tag. Verify the new bundle, authenticated API boundaries, archive integrity, queue, execution, receipt and tracker counts. Roll back the image if startup fails. Older versions may not understand staged rows. Stop the worker and preserve new data before considering any database restore. Never restore over a running database.
 
 ## Handoff checklist
 
@@ -41,18 +41,26 @@ Check the service revision and read-only canonical mounts. Stop only Mango TEST,
 - [x] Separate staged archives, pending publication and verified ownership.
 - [x] Reuse the existing volume manager inside Library and test exact single and batch selection.
 - [ ] Validate live retrieval through each configured provider with individually authorized fixtures.
-- [ ] Validate optional publication and exact Komga verification in a separate writable sandbox with an isolated Komga server.
+- [x] Validate optional publication and exact Komga verification in a separate writable sandbox with an isolated Komga server.
 - [ ] Measure source search latency and queue throughput at production library scale. Extend provider scoring, per-series scheduling and language-specific edition coverage only where evidence supports it.
 
 ## Provider outages
 
 Both single-volume and series discovery replace results in a transaction. A provider error preserves the previous references for that provider so outstanding reviews can still resolve their exact selection. Fresh discovery results exclude older failed-provider entries. A later successful refresh can retire stale references. Staged byte counts come from the saved archive even when the in-memory transfer worker still has a zero-byte progress sample.
 
+## Shared publication route
+
+The shared Mango TEST deployment publishes English manga into the permanent Komga library. On 2026-12-12 the deployment was switched to isolation. The pre-isolation checkpoint at `5b1b0a0` captured the working route at 10:33 Eastern. The database snapshot before deploying `7357fd3` at 11:43 Eastern already contained the isolated settings. Commit `5009c7e` documented the change. The Compose file and SQLite settings are external to Git.
+
+On 2026-12-19 the English mapping was restored. The configured `pipeline.library_dir` is `/data/local/English`, backed by the same host directory that permanent Komga sees as `/manga`. The Mango mount allows publication. The Chinese canonical mount remains read-only. Preserve the current tracker and acquisition settings separately. Never restore the entire pre-isolation database to change one destination. Leave the deployment-wide isolation flag unset for the shared publisher.
+
+For a stranded publication, first check the target library ID, exact book path, file digest and number. Back up the configuration and databases. Preserve the source archive. Publish only to an absent destination with the existing no-replace semantics. Check the archive after copying. Run a targeted scan and validate the exact Komga book before completing the metadata handoff. Reconcile path references together. A failed execution may close only with matching completion evidence for the provider release, canonical file and verified book. Multi-item executions retain their normal aggregate handling.
+
 ## Publication verification and isolated output
 
 A file written under a writable TEST mount cannot be discovered by scanning a separate read-only canonical tree. Compare the host source of the Mango output bind with the host source of the reader's library bind. The container paths can differ. For example, the same isolated host directory can be mounted as /data/books for Mango and /books for a disposable Komga server. Check the Komga library root with its authenticated library listing and confirm the configured library ID.
 
-Set `MANGO_ISOLATED_PUBLICATION=1` on the shared TEST service while its writable output is outside the configured Komga library. Mango keeps publication enabled if configured, saves the archive, and reports the missing integration under Activity. It skips publication scans and blocks retries against that unrelated library. Leave the canonical mounts read-only. The flag is an explicit deployment decision because a process inside one container cannot reliably infer the bind sources of another.
+Set `MANGO_ISOLATED_PUBLICATION=1` on disposable services whose writable output is outside the configured Komga library. Mango keeps publication enabled if configured, saves the archive, and reports the missing integration under Activity. It skips publication scans and blocks retries against that unrelated library. Leave the canonical mounts read-only. The flag is an explicit deployment decision because a process inside one container cannot reliably infer the bind sources of another.
 
 With a shared test directory and an isolated reader, configure the correct library and remove the flag on that isolated service only. Confirm the exact book URL maps back to the published file. A scan acknowledgement never establishes ownership. Retry Komga for a failed publication, or retry the metadata handoff when present. Automatic verification retries stop after five unsuccessful worker checks. A terminal failure stays stopped across restarts. Inspect file integrity, directory access, library ID and scan activity before manual retry. Preserve the existing published path and any transfer data.
 

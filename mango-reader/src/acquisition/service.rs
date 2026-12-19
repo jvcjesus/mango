@@ -178,6 +178,52 @@ pub(crate) fn record_metadata_action_required(
     Ok(())
 }
 
+/// A failed scan can leave a terminal execution even after a successful retry.
+/// Only close a single-release execution with matching durable provider and book evidence.
+fn settle_verified_publications(conn: &rusqlite::Connection, chapter: Option<i64>) -> Result<()> {
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT i.id, e.id, r.chapter_id
+         FROM acquisition_execution_items i
+         JOIN acquisition_executions e ON e.id=i.execution_id
+         JOIN publication_receipts r ON r.chapter_id=i.download_job_id AND r.manga_id=e.manga_id
+         JOIN acquisition_history h ON h.chapter_id=r.chapter_id AND h.manga_id=e.manga_id
+              AND h.canonical_path=r.canonical_path AND h.outcome='completed'
+              AND h.source_type=i.provider AND h.external_job_id=i.provider_candidate_id
+         LEFT JOIN metadata_handoffs k ON k.chapter_id=r.chapter_id
+         WHERE (?1 IS NULL OR i.download_job_id=?1)
+           AND i.status NOT IN ('CANCELLED','SKIPPED')
+           AND e.status NOT IN ('COMPLETED','CANCELLED','STALE')
+           AND r.verified_ownership=1 AND r.verification_status='verified'
+           AND LENGTH(r.komga_book_id)>0 AND r.published_at>=e.created_at
+           AND (k.chapter_id IS NULL OR (k.state='succeeded' AND k.komga_book_id=r.komga_book_id))
+           AND NOT EXISTS (SELECT 1 FROM downloads d WHERE d.chapter_id=r.chapter_id)
+           AND NOT EXISTS (SELECT 1 FROM acquisition_execution_items other
+                           WHERE other.execution_id=e.id AND other.id<>i.id)",
+    )?;
+    let rows = stmt.query_map([chapter], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))
+    })?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let now = crate::db::now();
+    for (item, execution, job) in rows {
+        conn.execute(
+            "UPDATE acquisition_execution_items SET status='COMPLETED', error_message=NULL,
+             updated_at=?2 WHERE id=?1",
+            rusqlite::params![item, now],
+        )?;
+        conn.execute(
+            "UPDATE acquisition_executions SET status='COMPLETED', failure_reason=NULL,
+             completed_at=?2, updated_at=?2 WHERE id=?1",
+            rusqlite::params![execution, now],
+        )?;
+        conn.execute(
+            "UPDATE candidate_approvals SET status='completed'
+             WHERE execution_id=?1 AND chapter_id=?2 AND status='queued'",
+            rusqlite::params![execution, job],
+        )?;
+    }
+    Ok(())
+}
+
 pub(crate) fn complete_queued_publication(conn: &rusqlite::Connection, chapter: i64) -> Result<()> {
     let current_time = crate::db::now();
 
@@ -255,7 +301,7 @@ pub(crate) fn complete_queued_publication(conn: &rusqlite::Connection, chapter: 
     );
 
     conn.execute("DELETE FROM downloads WHERE chapter_id=?1", [chapter])?;
-    Ok(())
+    settle_verified_publications(conn, Some(chapter))
 }
 
 fn preserve_queued_identity(
@@ -2915,6 +2961,9 @@ impl AcquisitionService {
 
     pub async fn reconcile_executions_on_startup(&self) -> Result<()> {
         let pending_ids = self.db.call(|conn| {
+            let tx = conn.transaction()?;
+            settle_verified_publications(&tx, None)?;
+            tx.commit()?;
             let settled = crate::acquisition::execution::settle_unstarted_failures(conn, None)?;
             if settled > 0 {
                 tracing::info!(settled, "Reconciled items in plans that failed before queueing");
@@ -2932,4 +2981,35 @@ impl AcquisitionService {
         }
         Ok(())
     }
+}
+
+#[test]
+fn failed_execution_requires_verified_matching_release_and_finished_handoff() {
+    let c = rusqlite::Connection::open_in_memory().unwrap();
+    c.execute_batch(
+        "CREATE TABLE acquisition_execution_items(id,execution_id,download_job_id,provider,provider_candidate_id,status,error_message,updated_at);
+         CREATE TABLE acquisition_executions(id,manga_id,status,created_at,failure_reason,completed_at,updated_at);
+         CREATE TABLE publication_receipts(chapter_id,manga_id,canonical_path,verified_ownership,verification_status,komga_book_id,published_at);
+         CREATE TABLE acquisition_history(chapter_id,manga_id,canonical_path,outcome,source_type,external_job_id);
+         CREATE TABLE metadata_handoffs(chapter_id,state,komga_book_id);
+         CREATE TABLE downloads(chapter_id);
+         CREATE TABLE candidate_approvals(execution_id,chapter_id,status);
+         INSERT INTO acquisition_execution_items VALUES('item','exec',1,'madokami','v8','FAILED','scan',1);
+         INSERT INTO acquisition_executions VALUES('exec',2,'FAILED',0,'scan',1,1);
+         INSERT INTO publication_receipts VALUES(1,2,'book',1,'verified','id',2);
+         INSERT INTO acquisition_history VALUES(1,2,'book','completed','madokami','other');
+         INSERT INTO metadata_handoffs VALUES(1,'pending','id');
+         INSERT INTO candidate_approvals VALUES('exec',1,'queued');",
+    ).unwrap();
+    let state = || c.query_row("SELECT status FROM acquisition_executions", [], |r| r.get::<_, String>(0)).unwrap();
+    settle_verified_publications(&c, None).unwrap();
+    assert_eq!(state(), "FAILED");
+    c.execute("UPDATE metadata_handoffs SET state='succeeded'", []).unwrap();
+    settle_verified_publications(&c, None).unwrap();
+    assert_eq!(state(), "FAILED");
+    c.execute("UPDATE acquisition_history SET external_job_id='v8'", []).unwrap();
+    settle_verified_publications(&c, Some(1)).unwrap();
+    assert_eq!(state(), "COMPLETED");
+    settle_verified_publications(&c, None).unwrap();
+    assert_eq!(state(), "COMPLETED");
 }
